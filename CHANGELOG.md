@@ -8,6 +8,18 @@
 的上下文管理与记忆能力移植到 DSH 的插件 / surface 体系上。代码出处、被 vendored 的第三方文件与
 钉住的上游 revision 见 [NOTICE](NOTICE)；上游自身的变更历史请见上游仓库。
 
+## [Unreleased]
+
+### Added
+
+- **中文短语 trigram 检索车道**：维护 tick 在单事务中创建并同步 `memories_trigram`（FTS5
+  trigram）；CJK 三字及以上短语用 BM25 排名进入现有 0.7/0.3 融合。索引缺失或损坏时搜索
+  跳过该车道并回退原有 FTS / LIKE 路径，两字 CJK 查询仍由 LIKE 兜底。`retrieval-eval`
+  现按 baseline / LIKE / trigram 输出 hit@1、hit@3、hit@10、MRR 与平均耗时。
+- **CJK trigram 升级为主车道**：三字及以上 CJK 查询先用 trigram/BM25，命中为空、索引
+  不可用或查询失败时才回退 legacy FTS；`countCandidates` 与搜索路径保持同一选择规则。
+  评测脚本新增 `production` 车道，直接度量该生产分支。
+
 ## [0.11.3] - 2026-11-26
 
 **注入的记忆不再被误当成用户对当前轮次的要求。** 起因是一个实际观察到的现象：注入的记忆块与用户

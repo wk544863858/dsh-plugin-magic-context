@@ -294,6 +294,16 @@ export type EmbeddingStoreResult =
   | { readonly ok: true; readonly id: number; readonly created: boolean }
   | MemoryWriteFailure
 
+export interface MemoryTrigramSyncResult {
+  readonly ok: boolean
+  readonly reason?: 'unavailable' | 'read-only' | 'database-error'
+  readonly detail?: string
+  readonly createdTable: boolean
+  readonly inserted: number
+  readonly deleted: number
+  readonly durationMs: number
+}
+
 export interface MemoryWriter {
   readonly dbPath: string
   readonly status: MemoryWriterStatus
@@ -357,6 +367,15 @@ export interface MemoryWriter {
     readonly modelId: string
     readonly vector: Float32Array
   }): EmbeddingStoreResult
+  /**
+   * Maintain the optional `memories_trigram` FTS5 table. The table is plugin
+   * infrastructure (not contract storage), so an existing corpus does not have
+   * it until the first maintenance tick; the search lane treats its absence as
+   * "skip". One `BEGIN IMMEDIATE` creates/reconciles it against the visible
+   * memory pool. Sizing note: a live 5,008-row corpus builds in under a second
+   * inside one transaction.
+   */
+  syncTrigramIndex(): MemoryTrigramSyncResult
   /** `archive`: `status = 'archived'` (± reason/supersede) plus an `archive`/`superseded` delta. */
   archiveMemory(input: ArchiveMemoryInput): MemoryWriteResult
   /** `merge`: sources superseded into the aggregated target; `superseded` + `update` deltas. */
@@ -765,6 +784,15 @@ export function openMemoryWriter(options: MemoryWriterOptions): MemoryWriter {
       countDomainMemories: () => 0,
       readContents: () => [],
       storeEmbedding: () => refused,
+      syncTrigramIndex: () => ({
+        ok: false,
+        reason: 'unavailable',
+        detail,
+        createdTable: false,
+        inserted: 0,
+        deleted: 0,
+        durationMs: 0,
+      }),
       updateMemory: () => refused,
       archiveMemory: () => refused,
       mergeMemory: () => refused,
@@ -913,6 +941,11 @@ export function openMemoryWriter(options: MemoryWriterOptions): MemoryWriter {
       ? db.prepare('DELETE FROM memory_verifications WHERE memory_id = ?')
       : undefined
 
+    const createTrigramTable = (): boolean => {
+      db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS memories_trigram USING fts5(content, tokenize='trigram')")
+      return true
+    }
+
     const maxFor = (identity: string): number => {
       const row = maxId.get(identity) as { id: number | null } | undefined
       return row?.id ?? 0
@@ -951,7 +984,7 @@ export function openMemoryWriter(options: MemoryWriterOptions): MemoryWriter {
      * `BEGIN IMMEDIATE` (contract §10.2): a read-then-write must take the write
      * lock up front, and SQLite does not honour `busy_timeout` while upgrading.
      */
-    const runImmediate = <T>(body: () => T): T | MemoryWriteFailure => {
+    const runImmediate = <T>(body: () => T): T => {
       db.exec('BEGIN IMMEDIATE')
       try {
         const value = body()
@@ -964,6 +997,80 @@ export function openMemoryWriter(options: MemoryWriterOptions): MemoryWriter {
           /* the transaction may already be gone */
         }
         throw error
+      }
+    }
+
+    const syncTrigramIndex = (): MemoryTrigramSyncResult => {
+      if (corpusFenced) {
+        return {
+          ok: false,
+          reason: 'read-only',
+          detail: writerStatus.detail,
+          createdTable: false,
+          inserted: 0,
+          deleted: 0,
+          durationMs: 0,
+        }
+      }
+      const startedAt = performance.now()
+      try {
+        return runImmediate<MemoryTrigramSyncResult>(() => {
+          let inserted = 0
+          let deleted = 0
+          const hadTable = tables.has('memories_trigram')
+          let createdTable = false
+          if (!hadTable) createdTable = createTrigramTable()
+          if (createdTable) tables.add('memories_trigram')
+          // Reconcile from id/content, not from a fragile content hash: an
+          // update can reuse the normalized hash if the category changed, and
+          // FTS5 has no UPDATE for external content.
+          const missing = db.prepare(`
+            SELECT m.id, m.content
+            FROM memories m
+            LEFT JOIN memories_trigram t ON t.rowid = m.id
+            WHERE m.status IN ('active','permanent')
+              AND (m.expires_at IS NULL OR m.expires_at > ?)
+              AND t.rowid IS NULL
+          `).all(now())
+          const stale = db.prepare(`
+            SELECT t.rowid AS id
+            FROM memories_trigram t
+            LEFT JOIN memories m ON m.id = t.rowid
+            WHERE m.id IS NULL
+              OR m.status NOT IN ('active','permanent')
+              OR (m.expires_at IS NOT NULL AND m.expires_at <= ?)
+              OR m.content <> t.content
+          `).all(now())
+          const insert = db.prepare('INSERT INTO memories_trigram(rowid, content) VALUES(?, ?)')
+          const remove = db.prepare('DELETE FROM memories_trigram WHERE rowid = ?')
+          for (const row of missing as Array<{ id: number; content: string }>) {
+            insert.run(Number(row.id), row.content)
+            inserted += 1
+          }
+          for (const row of stale as Array<{ id: number }>) {
+            remove.run(Number(row.id))
+            deleted += 1
+          }
+          return {
+            ok: true,
+            createdTable,
+            inserted,
+            deleted,
+            durationMs: Math.round(performance.now() - startedAt),
+          }
+        })
+      } catch (error) {
+        const detail = errText(error)
+        options.logger.warn(`magic-context memory: trigram index sync failed: ${detail}`)
+        return {
+          ok: false,
+          reason: 'database-error',
+          detail,
+          createdTable: false,
+          inserted: 0,
+          deleted: 0,
+          durationMs: Math.round(performance.now() - startedAt),
+        }
       }
     }
 
@@ -1257,6 +1364,7 @@ export function openMemoryWriter(options: MemoryWriterOptions): MemoryWriter {
           return databaseFailure('store-embedding', error)
         }
       },
+      syncTrigramIndex,
       updateMemory: (input) => {
         if (!Number.isInteger(input.id) || input.id <= 0) {
           return refusal(
@@ -1572,7 +1680,7 @@ export function openMemoryWriter(options: MemoryWriterOptions): MemoryWriter {
             }
             return { ok: true }
           })
-          if (!outcome.ok) return { ok: false, recorded, skipped: skipped(), reason: outcome.reason }
+          if (!outcome.ok) return { ok: false, recorded, skipped: skipped(), reason: 'database-error' }
           return { ok: true, recorded, skipped: skipped() }
         } catch (error) {
           const detail = errText(error)

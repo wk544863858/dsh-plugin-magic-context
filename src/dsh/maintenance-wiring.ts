@@ -23,6 +23,7 @@ import type { Journal } from '../core/journal.ts'
 import { memorySample, runMaintenanceTick, type MaintenanceLlm } from '../core/maintenance.ts'
 import { PROFILE_REVIEW_META_KEY, runProfileReview, type ProfileReviewLlm, type ProfileReviewOutcome } from '../core/profile-review.ts'
 import type { VectorBackfillOutcome } from '../core/vector-backfill.ts'
+import type { MemoryTrigramSyncResult } from '../core/memory-write.ts'
 import { quotaSkipSince, resolveMaintenanceRoute, ROUTE_QUOTA_HOLD_MS, RouteHealth, type RouteChoice } from '../core/route-health.ts'
 
 /** WP11 default batch: how many vectors one maintenance tick may add. */
@@ -68,6 +69,8 @@ export interface MaintenanceWiring {
   profileReviewLast: () => ProfileReviewOutcome | undefined
   /** The newest vector-backfill outcome (WP11), same panel. */
   vectorBackfillLast: () => VectorBackfillOutcome | undefined
+  /** Newest trigram index sync outcome (CJK lane), same panel contract. */
+  trigramSyncLast: () => MemoryTrigramSyncResult | undefined
 }
 
 export function wireMaintenance(input: {
@@ -80,6 +83,8 @@ export function wireMaintenance(input: {
   profileWriter: ProfileWriter | undefined
   /** WP11: the lane's backfill closure; absent when the lane is unusable. */
   vectorBackfill?: (limit: number, journal: Journal) => Promise<VectorBackfillOutcome | undefined>
+  /** Optional CJK trigram index maintenance; absent when the lane is unusable. */
+  trigramSync?: (journal: Journal) => MemoryTrigramSyncResult
   /** Volatile per-provider quota observations, fed from `agent/request-error`. */
   routeHealth: RouteHealth
   /** The main conversation's latest route; the tick follows it when unpinned. */
@@ -90,11 +95,12 @@ export function wireMaintenance(input: {
   /** The compaction engine sets this when the adapter is disposed. */
   isDisposed: () => boolean
 }): MaintenanceWiring {
-  const { ctx, config, stores, journal, llm, writer, profileWriter, vectorBackfill, routeHealth, lastSessionRoute, projects, disposers, isDisposed } = input
+  const { ctx, config, stores, journal, llm, writer, profileWriter, vectorBackfill, trigramSync, routeHealth, lastSessionRoute, projects, disposers, isDisposed } = input
   const { seenIdentities } = projects
   let maintenanceLast: MaintenanceLast | undefined
   let profileReviewLast: ProfileReviewOutcome | undefined
   let vectorBackfillLast: VectorBackfillOutcome | undefined
+  let trigramSyncLast: MemoryTrigramSyncResult | undefined
   let maintenanceBusy = false
   let maintenanceBusySince: number | undefined
   const runMaintenance = async (): Promise<void> => {
@@ -250,6 +256,13 @@ export function wireMaintenance(input: {
           vectorBackfillLast = outcome
         }
       }
+
+      // Maintain the optional CJK trigram lane after the vector lane. Like the
+      // vector lane it is global and no model call is involved; unlike it, the
+      // first successful run creates plugin infrastructure in the own corpus.
+      if (trigramSync !== undefined) {
+        trigramSyncLast = trigramSync(journal)
+      }
     } catch (error) {
       journal.error('maintenance', `maintenance tick failed: ${errText(error)}`)
     } finally {
@@ -317,5 +330,6 @@ export function wireMaintenance(input: {
     maintenanceLast: () => maintenanceLast,
     profileReviewLast: () => profileReviewLast,
     vectorBackfillLast: () => vectorBackfillLast,
+    trigramSyncLast: () => trigramSyncLast,
   }
 }

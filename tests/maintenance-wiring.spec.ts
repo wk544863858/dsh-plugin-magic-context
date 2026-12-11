@@ -149,6 +149,29 @@ function maintenanceRows(journalPath: string): Array<{ level: string; summary: s
   }
 }
 
+function trigramRows(journalPath: string): Array<{ level: string; summary: string; data: Record<string, unknown> }> {
+  const db = new DatabaseSync(journalPath, { readOnly: true })
+  try {
+    return db.prepare("SELECT level, summary, data FROM journal WHERE kind = 'search-hint' AND summary LIKE 'trigram lane%' ORDER BY id ASC").all()
+      .map(row => ({
+        level: String(row.level),
+        summary: String(row.summary),
+        data: JSON.parse(String(row.data ?? '{}')) as Record<string, unknown>,
+      }))
+  } finally {
+    db.close()
+  }
+}
+
+function trigramCount(memoryDbPath: string): number {
+  const db = new DatabaseSync(memoryDbPath, { readOnly: true })
+  try {
+    return Number((db.prepare('SELECT COUNT(*) AS n FROM memories_trigram').get() as { n: number }).n)
+  } finally {
+    db.close()
+  }
+}
+
 /** The newest `boot` row (effective switches live in its data.switches). */
 function bootRow(journalPath: string): { level: string; data: Record<string, unknown> } {
   const db = new DatabaseSync(journalPath, { readOnly: true })
@@ -224,6 +247,31 @@ describe('maintenance sweep wiring (real plugin, fake clock)', () => {
       expect(rowSnapshot(store.path, store.id)).toMatchObject({ verificationStatus: 'verified' })
       // banked as metadata only: the memory's content and status are untouched
       expect(rowSnapshot(store.path, store.id).verifiedAt).not.toBeNull()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('maintains the CJK trigram lane on the maintenance tick', async () => {
+    vi.useFakeTimers()
+    const cwd = tempDir('mc-maint-trigram-')
+    const store = makeMemoryDb(resolveIdentitySpec(cwd)!)
+    const { ctx, journalPath } = await boot({ memoryDbPath: store.path, cwd, maintenance: true })
+    try {
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      expect(trigramCount(store.path)).toBe(1)
+      const first = trigramRows(journalPath)
+      expect(first).toHaveLength(1)
+      expect(first[0]!.level).toBe('info')
+      expect(first[0]!.data).toMatchObject({ outcome: 'synchronized', createdTable: true, inserted: 1, deleted: 0 })
+
+      // The second tick proves reconciliation is idempotent, not append-only.
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(trigramCount(store.path)).toBe(1)
+      const second = trigramRows(journalPath)
+      expect(second).toHaveLength(2)
+      expect(second[1]!.data).toMatchObject({ outcome: 'synchronized', createdTable: false, inserted: 0, deleted: 0 })
     } finally {
       await ctx.fiber.dispose()
     }

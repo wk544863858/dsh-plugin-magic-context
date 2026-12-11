@@ -41,6 +41,13 @@ export const MAX_MEMORY_SEARCH_LIMIT = 25;
 export const MAX_IN_MEMORY_EMBEDDINGS = 32;
 const ID_SHAPED_QUERY_MAX_TOKENS = 5;
 const ID_SHAPED_TOKEN = /^#?\d+$/;
+const CJK_MIN_QUERY_LENGTH = 2;
+const CJK_LIKE_ESCAPE = /[\u0000%_\\]/g;
+const CJK_TEXT = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u;
+const CJK_LIKE_TERM_MAX = 4;
+const CJK_LIKE_TERM = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u;
+const CJK_TRIGRAM_TERM_MAX = 2;
+const CJK_TRIGRAM_MIN_QUERY_LENGTH = 3;
 
 export interface MemorySearchSpace {
   /** Own identities: full visibility (MC `ownIdentities`). */
@@ -93,6 +100,10 @@ export type MemorySearchOutcome =
     readonly hits: readonly MemorySearchHit[]
     /** Rendered `Found N results for "…"` block (MC formatSearchResults). */
     readonly text: string
+    /** Which FTS lane produced candidates; `miss` means neither query matched. */
+    readonly ftsMode: 'strict' | 'relaxed' | 'cjk' | 'miss' | 'disabled'
+    /** Which CJK corrective lane ran; absent means no CJK correction. */
+    readonly cjkLane?: 'trigram' | 'like'
     readonly ftsMatches: number
     readonly semanticMatches: number
     /** A2: memory hits suppressed because the injected block already renders them. */
@@ -102,6 +113,9 @@ export type MemorySearchOutcome =
 
 export interface MemorySearch {
   search(request: MemorySearchRequest): Promise<MemorySearchOutcome>
+  /** Number of visible candidates before suppression, for privacy-safe telemetry. */
+  countCandidates(request: Omit<MemorySearchRequest, 'limit' | 'visibleMemoryIds' | 'embedTexts'>)
+    : Promise<number>
   /**
    * The store's dominant embedding identity (MC vectors are fenced per model;
    * the adapter follows whichever identity the shared store actually uses).
@@ -131,6 +145,40 @@ export function relaxedFtsQuery(query: string): string {
     .filter((token) => token.length > 2 || /\d/.test(token))
     .slice(0, 16);
   return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(' OR ');
+}
+
+/**
+ * CJK probe for a store using the unicode61 tokenizer. A contiguous CJK run
+ * is one token there, so `MATCH '记忆'` only finds rows whose token is exactly
+ * that run. Real memories instead carry the phrase inside a longer Chinese
+ * sentence, which requires substring semantics. Unicode61 has no substring
+ * operator, so the probe runs against `memories.content` directly.
+ *
+ * The probe only runs when normal FTS produced nothing and the query carries
+ * CJK; it is a corrective lane for the tokenizer, not a general LIKE search.
+ */
+export function cjkLikeTerms(query: string): string[] {
+  if (!CJK_TEXT.test(query)) return [];
+  return [...new Set(query.match(
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu,
+  ) ?? [])]
+    .filter(term => term.length >= CJK_MIN_QUERY_LENGTH)
+    .sort((left, right) => right.length - left.length)
+    .slice(0, CJK_LIKE_TERM_MAX);
+}
+
+export function cjkTrigramTerms(query: string): string[] {
+  if (!CJK_TEXT.test(query)) return [];
+  return [...new Set(query.match(
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu,
+  ) ?? [])]
+    .filter(term => term.length >= CJK_TRIGRAM_MIN_QUERY_LENGTH)
+    .sort((left, right) => right.length - left.length)
+    .slice(0, CJK_TRIGRAM_TERM_MAX);
+}
+
+function escapeLike(value: string): string {
+  return value.replace(CJK_LIKE_ESCAPE, match => `\\${match}`);
 }
 
 /** MC parseIdShapedQuery (search.ts:297-321) — a query made only of id tokens
@@ -206,6 +254,7 @@ interface MemorySearchRow {
   createdAt: number
 }
 
+
 export function openMemorySearch(options: {
   readonly dbPath: string
   readonly logger?: {
@@ -221,6 +270,7 @@ export function openMemorySearch(options: {
     const reason = `search store unavailable: ${errText(error)}`;
     return {
       search: () => Promise.resolve({ ok: false, reason }),
+      countCandidates: () => Promise.resolve(0),
       dominantEmbeddingModel: () => undefined,
       paritySample: () => undefined,
       close: () => {},
@@ -241,6 +291,7 @@ export function openMemorySearch(options: {
   // embeddings table runs with the remaining lane(s) (MC treats a failed FTS
   // query as an empty lane, search.ts:793-798).
   const hasFts = tableExists('memories_fts');
+  const hasTrigram = tableExists('memories_trigram');
   const hasVectors = tableExists('memory_embeddings');
 
   const search = async (request: MemorySearchRequest): Promise<MemorySearchOutcome> => {
@@ -261,6 +312,7 @@ export function openMemorySearch(options: {
           ok: true,
           hits: empty,
           text: formatSearchResults(trimmed, empty),
+          ftsMode: 'disabled',
           ftsMatches: 0,
           semanticMatches: 0,
           suppressedVisible: 0,
@@ -290,6 +342,7 @@ export function openMemorySearch(options: {
           ok: true,
           hits,
           text: formatSearchResults(trimmed, hits),
+          ftsMode: 'disabled',
           ftsMatches: hits.length,
           semanticMatches: 0,
           suppressedVisible: 0,
@@ -315,13 +368,49 @@ export function openMemorySearch(options: {
           matchValue, request.now, ...params, FTS_SEMANTIC_CANDIDATE_LIMIT,
         ) as unknown as MemorySearchRow[];
       let ftsRows: MemorySearchRow[] = [];
-      if (hasFts) {
+      let ftsMode: 'strict' | 'relaxed' | 'cjk' | 'miss' | 'disabled' = 'disabled';
+      let cjkLane: 'trigram' | 'like' | undefined;
+      const trigramTerms = hasTrigram ? cjkTrigramTerms(trimmed) : [];
+      if (hasTrigram && trigramTerms.length > 0) {
+        const matchValue = trigramTerms
+          .map(term => `"${term.replace(/"/g, '""')}"`)
+          .join(' OR ');
+        try {
+          const rows = db.prepare(
+            `SELECT memories.id AS id, memories.category AS category, memories.content AS content, memories.created_at AS createdAt`
+            + ` FROM memories_trigram INNER JOIN memories ON memories.id = memories_trigram.rowid`
+            + ` WHERE memories_trigram MATCH ?`
+            + ` AND memories.status IN ('active','permanent')`
+            + ` AND (memories.expires_at IS NULL OR memories.expires_at > ?)`
+            + clause
+            + ` ORDER BY bm25(memories_trigram), memories.updated_at DESC, memories.id ASC`
+            + ` LIMIT ?`,
+          ).all(matchValue, request.now, ...params, FTS_SEMANTIC_CANDIDATE_LIMIT) as unknown as MemorySearchRow[];
+          if (rows.length > 0) {
+            ftsRows = rows;
+            ftsMode = 'cjk';
+            cjkLane = 'trigram';
+          }
+        } catch (error) {
+          logger?.warn?.(`magic-context CJK trigram lane failed: ${errText(error)}`);
+        }
+      }
+
+      if (ftsRows.length === 0 && hasFts) {
         try {
           const sanitized = sanitizeFtsQuery(trimmed);
-          if (sanitized.length > 0) ftsRows = runFts(sanitized);
+          if (sanitized.length > 0) {
+            ftsRows = runFts(sanitized);
+            if (ftsRows.length > 0) ftsMode = 'strict';
+          }
           if (ftsRows.length === 0) {
             const relaxed = relaxedFtsQuery(trimmed);
-            if (relaxed.length > 0) ftsRows = runFts(relaxed);
+            if (relaxed.length > 0) {
+              ftsRows = runFts(relaxed);
+              ftsMode = ftsRows.length > 0 ? 'relaxed' : 'miss';
+            } else {
+              ftsMode = 'miss';
+            }
           }
         } catch (error) {
           // MC getFtsMatches:793-798 — a failed FTS query is an empty lane.
@@ -329,6 +418,34 @@ export function openMemorySearch(options: {
             `magic-context FTS lane failed: ${errText(error)}`,
           );
           ftsRows = [];
+          ftsMode = 'miss';
+        }
+      }
+
+      if (hasMemories && ftsRows.length === 0) {
+        const terms = cjkLikeTerms(trimmed);
+        if (terms.length > 0) {
+          const predicate = terms.map(() => 'memories.content LIKE ? ESCAPE \'\\\' COLLATE NOCASE').join(' OR ');
+          const likeParams = terms.map(term => `%${escapeLike(term)}%`);
+          try {
+            const rows = db.prepare(
+              `SELECT memories.id AS id, memories.category AS category, memories.content AS content, memories.created_at AS createdAt`
+              + ` FROM memories`
+              + ` WHERE ${predicate}`
+              + ` AND memories.status IN ('active','permanent')`
+              + ` AND (memories.expires_at IS NULL OR memories.expires_at > ?)`
+              + clause
+              + ` ORDER BY memories.updated_at DESC, memories.id ASC`
+              + ` LIMIT ?`,
+            ).all(...likeParams, request.now, ...params, FTS_SEMANTIC_CANDIDATE_LIMIT) as unknown as MemorySearchRow[];
+            if (rows.length > 0) {
+              ftsRows = rows;
+              ftsMode = 'cjk';
+              cjkLane = 'like';
+            }
+          } catch (error) {
+            logger?.warn?.(`magic-context CJK probe failed: ${errText(error)}`);
+          }
         }
       }
 
@@ -447,6 +564,8 @@ export function openMemorySearch(options: {
         ok: true,
         hits: page,
         text: formatSearchResults(trimmed, page),
+        ftsMode,
+        ...cjkLane === undefined ? {} : { cjkLane },
         ftsMatches: ftsRows.length,
         semanticMatches: semanticScores.size,
         suppressedVisible,
@@ -473,8 +592,82 @@ export function openMemorySearch(options: {
     }
   };
 
+  const countCandidates = async (
+    request: Omit<MemorySearchRequest, 'limit' | 'visibleMemoryIds' | 'embedTexts'>,
+  ): Promise<number> => {
+    const trimmed = request.query.trim();
+    if (trimmed.length === 0) return 0;
+    const { clause, params } = domainVisibilityPredicate(request.space);
+    let count = 0;
+    const vectorVisibility = domainVisibilityPredicate(request.space, 'm');
+    const trigramTerms = hasTrigram ? cjkTrigramTerms(trimmed) : [];
+    if (hasTrigram && trigramTerms.length > 0) {
+      const matchValue = trigramTerms.map(term => `"${term.replace(/"/g, '""')}"`).join(' OR ');
+      try {
+        const row = db.prepare(
+          `SELECT COUNT(*) AS n FROM (SELECT memories.id FROM memories_trigram`
+            + ` INNER JOIN memories ON memories.id = memories_trigram.rowid`
+            + ` WHERE memories_trigram MATCH ? AND memories.status IN ('active','permanent')`
+            + ` AND (memories.expires_at IS NULL OR memories.expires_at > ?)${clause})`,
+        ).get(matchValue, request.now, ...params) as { n: number };
+        count = Number(row.n);
+        if (count > 0) return count;
+      } catch {
+        count = 0;
+      }
+    }
+    if (count === 0 && hasFts) {
+      try {
+        const run = (matchValue: string): number => {
+          const row = db.prepare(
+        `SELECT COUNT(*) AS n FROM (SELECT memories.id FROM memories_fts INNER JOIN memories ON memories.id = memories_fts.rowid`
+            + ` WHERE memories_fts MATCH ? AND memories.status IN ('active','permanent')`
+        + ` AND (memories.expires_at IS NULL OR memories.expires_at > ?)${clause})`,
+          ).get(matchValue, request.now, ...params) as { n: number };
+          return Number(row.n);
+        };
+        const sanitized = sanitizeFtsQuery(trimmed);
+        if (sanitized.length > 0) {
+          count = run(sanitized);
+          if (count > 0) return count;
+        }
+        const relaxed = relaxedFtsQuery(trimmed);
+        if (relaxed.length > 0) count = run(relaxed);
+      } catch {
+        count = 0;
+      }
+    }
+    if (count === 0 && hasMemories) {
+      const terms = cjkLikeTerms(trimmed);
+      if (terms.length > 0) {
+        const predicate = terms.map(() => 'memories.content LIKE ? ESCAPE \'\\\' COLLATE NOCASE').join(' OR ');
+        const likeParams = terms.map(term => `%${escapeLike(term)}%`);
+        try {
+          const row = db.prepare(
+            `SELECT COUNT(*) AS n FROM (SELECT memories.id FROM memories`
+              + ` WHERE (${predicate}) AND memories.status IN ('active','permanent')`
+              + ` AND (memories.expires_at IS NULL OR memories.expires_at > ?)${clause})`,
+          ).get(...likeParams, request.now, ...params) as { n: number };
+          count = Number(row.n);
+        } catch {
+          count = 0;
+        }
+      }
+    }
+    if (hasVectors && request.queryEmbedding !== null && request.queryModelId !== null) {
+      const row = db.prepare(
+        `SELECT COUNT(*) AS n FROM (SELECT m.id FROM memory_embeddings e INNER JOIN memories m ON m.id = e.memory_id`
+        + ` WHERE e.model_id = ? AND m.status IN ('active','permanent')`
+        + ` AND (m.expires_at IS NULL OR m.expires_at > ?)${vectorVisibility.clause})`,
+      ).get(request.queryModelId, request.now, ...vectorVisibility.params) as { n: number }
+      count += Number(row.n)
+    }
+    return count;
+  };
+
   return {
     search,
+    countCandidates,
     dominantEmbeddingModel: () => {
       if (!hasVectors) return undefined;
       try {

@@ -18,7 +18,7 @@ import type { Journal } from '../core/journal.ts'
 import { errText } from '../core/types.ts'
 import type { PressurePolicy } from '../core/policy.ts'
 import { openMemoryBridge, DEFAULT_SHARE_CATEGORIES, resolveIdentitySpec, type ActivePeerDomain } from '../core/memory-bridge.ts'
-import { openMemoryWriter, type MemoryWriter } from '../core/memory-write.ts'
+import { openMemoryWriter, type MemoryTrigramSyncResult, type MemoryWriter } from '../core/memory-write.ts'
 import { ensureOwnCorpusStore } from '../core/corpus-store.ts'
 import { syncMachineDomain } from '../core/machine-domain.ts'
 import { openProfileWriter, type ProfileWriter } from '../core/profile-write.ts'
@@ -60,6 +60,12 @@ export interface MemoryLane {
    * the lane is not usable; the caller must not treat it as "nothing to do".
    */
   vectorBackfill: (limit: number, journal: Journal) => Promise<VectorBackfillOutcome | undefined>
+  /**
+   * Maintain the optional CJK trigram search lane on the maintenance tick.
+   * `undefined` when the lane is unusable; the search itself always fail-opens
+   * to the legacy FTS/CJK LIKE paths when the table is absent.
+   */
+  trigramSync: ((journal: Journal) => MemoryTrigramSyncResult) | undefined
   memorySearch: MemorySearch | undefined
   /** A2: per-session memory ids the injected block currently renders. */
   visibleMemoryIdsBySession: Map<string, Set<number>>
@@ -359,6 +365,25 @@ export function openMemoryLane(
     })
   }
 
+  const trigramSync = memoryWriter === undefined || memoryWriter.status.ok !== true
+    ? undefined
+    : (journal: Journal): MemoryTrigramSyncResult => {
+      const outcome = memoryWriter.syncTrigramIndex()
+      const ok = outcome.ok === true
+      const summary = ok
+        ? `trigram lane synchronized (${String(outcome.inserted)} inserted, ${String(outcome.deleted)} deleted)`
+        : `trigram lane sync failed (${String(outcome.reason ?? 'unknown')})`
+      journal[ok ? 'info' : 'warn']('search-hint', summary, {
+        outcome: ok ? 'synchronized' : (outcome.reason ?? 'failed'),
+        createdTable: outcome.createdTable,
+        inserted: outcome.inserted,
+        deleted: outcome.deleted,
+        durationMs: outcome.durationMs,
+        ...outcome.detail === undefined ? {} : { detail: outcome.detail },
+      })
+      return outcome
+    }
+
   /** The ctx_memory `search` closure: bridge space + shared-space gate. */
   const memorySearchForTool: MemoryToolSearch | undefined = memorySearch === undefined
     ? undefined
@@ -526,6 +551,7 @@ export function openMemoryLane(
     memoryWriter,
     profileWriter,
     vectorBackfill,
+    trigramSync,
     memorySearch,
     visibleMemoryIdsBySession,
     corpusBootstrap,

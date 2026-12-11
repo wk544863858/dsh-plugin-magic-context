@@ -836,6 +836,61 @@ describe('agent write path (contract §11)', () => {
   })
 })
 
+describe('optional trigram index maintenance', () => {
+  it('creates the table and reconciles visible rows, updates, and removals', () => {
+    const path = createDb()
+    const keep = seedMemory(path, { project: OWN, category: 'ARCHITECTURE', content: '项目记忆越来越多后，召回精度会下降' })
+    const update = seedMemory(path, { project: OWN, category: 'CONFIG_VALUES', content: '旧配置内容' })
+    const archive = seedMemory(path, { project: OWN, category: 'CONSTRAINTS', content: '归档内容' })
+    const writer = openMemoryWriter({ dbPath: path, logger: silentLogger, now: () => T0 })
+    try {
+      const first = writer.syncTrigramIndex()
+      expect(first).toMatchObject({ ok: true, createdTable: true, inserted: 3, deleted: 0 })
+      expect(count(path, 'SELECT COUNT(*) AS c FROM memories_trigram')).toBe(3)
+
+      run(path, 'UPDATE memories SET content = ? WHERE id = ?', '新配置内容', update)
+      run(path, "UPDATE memories SET status = 'archived' WHERE id = ?", archive)
+      writer.writeMemory({
+        identity: OWN,
+        category: 'ARCHITECTURE',
+        content: '新增中文记忆',
+      })
+      const second = writer.syncTrigramIndex()
+      // Updated and archived rows are removed; the new row is inserted. FTS5
+      // has no UPDATE, so the changed row is gone after this pass and the next
+      // pass inserts its current content.
+      expect(second).toMatchObject({ ok: true, createdTable: false, deleted: 2, inserted: 1 })
+      const third = writer.syncTrigramIndex()
+      expect(third).toMatchObject({ ok: true, createdTable: false, deleted: 0, inserted: 1 })
+      expect(count(path, 'SELECT COUNT(*) AS c FROM memories_trigram')).toBe(3)
+
+      const indexed = one<{ content: string }>(
+        path,
+        'SELECT content FROM memories_trigram WHERE rowid = ?',
+        keep,
+      )
+      expect(indexed?.content).toContain('越来越多')
+      expect(one<{ content: string }>(path, 'SELECT content FROM memories_trigram WHERE rowid = ?', archive)).toBeUndefined()
+      expect(one<{ content: string }>(path, 'SELECT content FROM memories_trigram WHERE rowid = ?', update)?.content).toBe('新配置内容')
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('is idempotent when nothing changed', () => {
+    const path = createDb()
+    seedMemory(path, { project: OWN, category: 'ARCHITECTURE', content: '稳定中文记忆' })
+    const writer = openMemoryWriter({ dbPath: path, logger: silentLogger, now: () => T0 })
+    try {
+      writer.syncTrigramIndex()
+      const outcome = writer.syncTrigramIndex()
+      expect(outcome).toMatchObject({ ok: true, createdTable: false, inserted: 0, deleted: 0 })
+    } finally {
+      writer.close()
+    }
+  })
+})
+
 describe('taxonomy helpers', () => {
   it('accepts exactly the v2 categories for agent writes', () => {
     for (const category of V2_MEMORY_CATEGORIES) {

@@ -25,6 +25,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  cjkLikeTerms,
+  cjkTrigramTerms,
   formatSearchResults,
   openMemorySearch,
   parseIdShapedQuery,
@@ -156,6 +158,20 @@ describe('FTS text handling is MC storage-memory-fts.ts', () => {
     expect(relaxedFtsQuery('a b c ab')).toBe('')
   })
 
+  it('extracts bounded CJK probe terms only for CJK queries', () => {
+    expect(cjkLikeTerms('docker deployment')).toEqual([])
+    expect(cjkLikeTerms('记忆 越来越多 记忆')).toEqual(['越来越多', '记忆'])
+    // The corpus is dominated by Chinese phrases, not single ideographs; a
+    // one-character probe would be almost a wildcard. '中文' is the useful term.
+    expect(cjkLikeTerms('中文 one 二 三 四 五 六')).toEqual(['中文'])
+  })
+
+  it('extracts only the longest CJK trigram terms', () => {
+    expect(cjkTrigramTerms('docker deployment')).toEqual([])
+    expect(cjkTrigramTerms('记忆 越来越多 召回精度')).toEqual(['越来越多', '召回精度'])
+    expect(cjkTrigramTerms('中文 one 二 三 四 五 六')).toEqual([])
+  })
+
   it('parses id-shaped queries and rejects prose', () => {
     expect(parseIdShapedQuery('#920')).toEqual([920])
     expect(parseIdShapedQuery('920, 921')).toEqual([920, 921])
@@ -231,6 +247,103 @@ describe('hybrid scoring is MC search.ts', () => {
       expect(outcome.ftsMatches).toBe(1)
       expect(outcome.hits[0]!.matchType).toBe('fts')
       expect(outcome.hits[0]!.score).toBeCloseTo(0.8, 5)
+    } finally {
+      lane.close()
+    }
+  })
+
+  it('falls back to a CJK substring probe when unicode61 misses embedded phrases', async () => {
+    const path = createDb()
+    addFtsTable(path)
+    const id = seed(path, OWN, '项目记忆越来越多后，召回精度会下降')
+    seed(path, OWN, 'unrelated deployment row')
+    syncFts(path)
+    const lane = openMemorySearch({ dbPath: path, logger: silentLogger })
+    try {
+      const outcome = await lane.search({
+        query: '越来越多 精度',
+        space: space(),
+        now: T0 + 1000,
+        queryEmbedding: null,
+        queryModelId: null,
+      })
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok) return
+      expect(outcome.ftsMode).toBe('cjk')
+      expect(outcome.ftsMatches).toBe(1)
+      expect(outcome.hits.map(hit => hit.id)).toEqual([id])
+      expect(outcome.hits[0]!.matchType).toBe('fts')
+      expect(outcome.hits[0]!.score).toBeCloseTo(0.8, 5)
+    } finally {
+      lane.close()
+    }
+  })
+
+  it('prefers the trigram lane for long CJK phrases and falls back without the table', async () => {
+    const path = createDb()
+    addFtsTable(path)
+    const id = seed(path, OWN, '项目记忆越来越多后，召回精度会下降')
+    seed(path, OWN, 'unrelated legacy FTS row widget')
+    seed(path, OWN, 'unrelated deployment row')
+    syncFts(path)
+    const db = new DatabaseSync(path)
+    try {
+      db.exec("CREATE VIRTUAL TABLE memories_trigram USING fts5(content, tokenize='trigram')")
+      db.exec('INSERT INTO memories_trigram(rowid, content) SELECT id, content FROM memories')
+    } finally {
+      db.close()
+    }
+    const lane = openMemorySearch({ dbPath: path, logger: silentLogger })
+    try {
+      const outcome = await lane.search({
+        query: '越来越多 精度',
+        space: space(),
+        now: T0 + 1000,
+        queryEmbedding: null,
+        queryModelId: null,
+      })
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok) return
+      expect(outcome.ftsMode).toBe('cjk')
+      expect(outcome.cjkLane).toBe('trigram')
+      expect(outcome.hits.map(hit => hit.id)).toEqual([id])
+
+      // A trigram candidate must win even when legacy FTS would also match.
+      // This query is trigram-shaped (CJK ≥3), while the legacy index can hit
+      // the unrelated Latin row below; choosing trigram first is the measured
+      // production mode for CJK.
+      const mixed = await lane.search({
+        query: '越来越多 widget',
+        space: space(),
+        now: T0 + 1000,
+        queryEmbedding: null,
+        queryModelId: null,
+      })
+      expect(mixed.ok).toBe(true)
+      if (!mixed.ok) return
+      expect(mixed.ftsMode).toBe('cjk')
+      expect(mixed.cjkLane).toBe('trigram')
+      expect(mixed.hits.map(hit => hit.id)).toEqual([id])
+
+      // No table: the same query must fall through to the LIKE corrective lane.
+      const reopen = new DatabaseSync(path)
+      try {
+        reopen.exec('DROP TABLE memories_trigram')
+      } finally {
+        reopen.close()
+      }
+      const fallback = await lane.search({
+        query: '越来越多 精度',
+        space: space(),
+        now: T0 + 1000,
+        queryEmbedding: null,
+        queryModelId: null,
+      })
+      expect(fallback.ok).toBe(true)
+      if (!fallback.ok) return
+      expect(fallback.ftsMode).toBe('cjk')
+      expect(fallback.cjkLane).toBe('like')
+      expect(fallback.hits.map(hit => hit.id)).toEqual([id])
     } finally {
       lane.close()
     }

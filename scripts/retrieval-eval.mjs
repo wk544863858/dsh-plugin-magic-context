@@ -11,15 +11,18 @@
  * score 降序 + id 升序 tiebreak。visibility 不设工作区过滤（对全部配置对称）。
  *
  * 用法：node scripts/retrieval-eval.mjs
+ * （可在副本语料上评测：`RETRIEVAL_CORPUS_OVERRIDE=... node scripts/retrieval-eval.mjs`；
+ * journal 查询仍读默认 adapter，避免把评测数据复制进仓库）
  */
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { relaxedFtsQuery, sanitizeFtsQuery } from '../src/core/memory-search.ts'
+import { cjkLikeTerms, cjkTrigramTerms, relaxedFtsQuery, sanitizeFtsQuery } from '../src/core/memory-search.ts'
 import { defaultEmbeddingCacheDir, openLocalEmbedder } from '../src/core/embedding-local.ts'
 
-const CORPUS = join(homedir(), '.local', 'share', 'cortexkit', 'magic-context-dsh-poc', 'memories.db')
-const ADAPTER = join(homedir(), '.local', 'share', 'cortexkit', 'magic-context-dsh-poc', 'dsh-magic-context.db')
+const LIVE_DIR = join(homedir(), '.local', 'share', 'cortexkit', 'magic-context-dsh-poc')
+const CORPUS = process.env.RETRIEVAL_CORPUS_OVERRIDE ?? join(LIVE_DIR, 'memories.db')
+const ADAPTER = join(LIVE_DIR, 'dsh-magic-context.db')
 const NOW = Date.now()
 const CONFIGS = [
   { name: 'current 0.7/0.3', sem: 0.7, fts: 0.3 },
@@ -31,9 +34,16 @@ const CONFIGS = [
   { name: 'pure-fts 0/1.0 (ref)', sem: 0.0, fts: 1.0 },
 ]
 
+const LANE_MODES = [
+  { name: 'baseline', lane: 'fts' },
+  { name: 'cjk-fallback', lane: 'like' },
+  { name: 'trigram', lane: 'trigram' },
+  { name: 'production', lane: 'production' },
+]
+
 export function loadQueries() {
   const db = new DatabaseSync(ADAPTER, { readOnly: true })
-  const rows = db.prepare("SELECT data FROM journal WHERE kind='tool-call' AND summary LIKE '%search%' ORDER BY id DESC").all()
+  const rows = db.prepare("SELECT data FROM journal WHERE kind='tool-call' AND summary LIKE '%search%' ORDER BY id DESC LIMIT 300").all()
   db.close()
   const seen = new Set()
   const queries = []
@@ -47,6 +57,10 @@ export function loadQueries() {
     } catch { /* payload is data, not a contract */ }
   }
   return queries
+}
+
+function hasCjk(query) {
+  return cjkLikeTerms(query).length > 0
 }
 
 export function termsOf(query) {
@@ -80,6 +94,7 @@ async function main() {
   const db = new DatabaseSync(CORPUS, { readOnly: true })
   const active = db.prepare("SELECT id, content FROM memories WHERE status IN ('active','permanent') AND (expires_at IS NULL OR expires_at > ?)").all(NOW)
   const contents = new Map(active.map(row => [Number(row.id), String(row.content)]))
+  const hasTrigram = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_trigram'").get() !== undefined
 
   // dominant 空间与全量向量
   const dominant = db.prepare('SELECT model_id, COUNT(*) AS n FROM memory_embeddings GROUP BY model_id ORDER BY n DESC LIMIT 1').get()
@@ -116,6 +131,24 @@ async function main() {
       + " AND (memories.expires_at IS NULL OR memories.expires_at > ?)"
       + " ORDER BY bm25(memories_fts), memories.updated_at DESC, memories.id ASC LIMIT 50",
   ).all(matchValue, NOW).map(row => Number(row.id))
+  const trigramSql = (matchValue) => db.prepare(
+    "SELECT memories.id AS id FROM memories_trigram JOIN memories ON memories.id = memories_trigram.rowid"
+      + " WHERE memories_trigram MATCH ? AND memories.status IN ('active','permanent')"
+      + " AND (memories.expires_at IS NULL OR memories.expires_at > ?)"
+      + " ORDER BY bm25(memories_trigram), memories.updated_at DESC, memories.id ASC LIMIT 50",
+  ).all(matchValue, NOW).map(row => Number(row.id))
+  const likeIds = (query) => {
+    const terms = cjkLikeTerms(query)
+    if (terms.length === 0) return []
+    const ids = []
+    const folded = [...contents.entries()].map(([id, content]) => [id, content.toLowerCase()])
+    for (const term of terms) {
+      for (const [id, content] of folded) {
+        if (content.includes(term)) ids.push(id)
+      }
+    }
+    return [...new Set(ids)].sort((left, right) => right - left)
+  }
 
   const cases = []
   for (let qi = 0; qi < queries.length; qi += 1) {
@@ -129,7 +162,7 @@ async function main() {
         if (content.toLowerCase().includes(required)) oracle.add(id)
       }
     }
-    // FTS 车道（严格 AND → 宽松 OR）
+    // FTS 车道（严格 AND → 宽松 OR；CJK 兜底/三字 trigram 为对照车道）
     let ftsIds = []
     try {
       const strict = sanitizeFtsQuery(query)
@@ -144,13 +177,129 @@ async function main() {
     if (qvec !== undefined) {
       for (const [id, vec] of vectors) semScores.set(id, clamp01(cosine(qvec, vec)))
     }
-    cases.push({ query, terms, oracle, ftsIds, semScores, isChinese: /[^\x00-\x7f]/.test(query) })
+    const trigramIds = []
+    const trigramTiming = []
+    const productionIds = []
+    const productionTiming = []
+    if (hasTrigram) {
+      const match = cjkTrigramTerms(query)
+        .map(term => `"${term.replace(/"/g, '""')}"`)
+        .join(' OR ')
+      if (match.length > 0) {
+        const startedAt = performance.now()
+        trigramIds.push(...trigramSql(match))
+        trigramTiming.push(performance.now() - startedAt)
+        productionIds.push(...trigramIds)
+        productionTiming.push(trigramTiming.at(-1))
+      }
+    }
+    if (productionIds.length === 0) {
+      const startedAt = performance.now()
+      productionIds.push(...ftsIds)
+      productionTiming.push(performance.now() - startedAt)
+    }
+    const likeTiming = []
+    if (cjkLikeTerms(query).length > 0) {
+      const startedAt = performance.now()
+      likeIds(query)
+      likeTiming.push(performance.now() - startedAt)
+    }
+    cases.push({
+      query,
+      terms,
+      oracle,
+      ftsIds,
+      semScores,
+      trigramIds,
+      productionIds,
+      likeIds: hasCjk(query) ? likeIds(query) : [],
+      trigramTiming,
+      productionTiming,
+      likeTiming,
+      ftsTiming: [],
+      isChinese: hasCjk(query),
+    })
   }
   db.close()
 
   const oracleEmpty = cases.filter(c => c.oracle.size === 0).length
   const scored = cases.filter(c => c.oracle.size > 0)
+  const zh = scored.filter(c => c.isChinese)
+  const en = scored.filter(c => !c.isChinese)
   console.log(`oracle 相关行非空的查询 ${String(scored.length)} 条（空 ${String(oracleEmpty)} 条不计入指标）`)
+
+  // 车道 A/B 与现有融合共用同一语义信号，只替换 FTS 侧来源
+  const laneIds = (item, mode) => {
+    if (mode === 'fts') return item.ftsIds
+    if (mode === 'trigram') return item.trigramIds
+    if (mode === 'production') return item.productionIds
+    return item.likeIds
+  }
+  const rankOfLane = (item, config, mode) => {
+    const ftsIds = laneIds(item, mode)
+    const ftsRank = new Map(config.fts > 0 ? ftsIds.map((id, rank) => [id, 1 / (rank + 1)]) : [])
+    const ids = new Set([...(config.sem > 0 ? item.semScores.keys() : []), ...ftsRank.keys()])
+    const fused = []
+    for (const id of ids) {
+      const sem = config.sem > 0 ? item.semScores.get(id) : undefined
+      const fts = ftsRank.get(id)
+      let score = 0
+      if (sem !== undefined && fts !== undefined) score = config.sem * sem + config.fts * fts
+      else if (sem !== undefined) score = sem * 0.8
+      else if (fts !== undefined) score = fts * 0.8
+      if (score > 0) fused.push({ id, score })
+    }
+    fused.sort((left, right) => right.score - left.score || left.id - right.id)
+    return fused.map(row => row.id)
+  }
+
+  const metrics = (subset, mode) => {
+    let hit1 = 0
+    let hit3 = 0
+    let hit10 = 0
+    let mrr = 0
+    let elapsed = 0
+    const timings = mode === 'trigram'
+      ? subset.flatMap(item => item.trigramTiming)
+      : mode === 'production'
+        ? subset.flatMap(item => item.productionTiming)
+      : mode === 'like'
+        ? subset.flatMap(item => item.likeTiming)
+        : []
+    for (const value of timings) elapsed += value
+    for (const item of subset) {
+      const ranked = rankOfLane(item, CONFIGS[0], mode).slice(0, 10)
+      const first = ranked.findIndex(id => item.oracle.has(id))
+      if (first >= 0) {
+        hit10 += 1
+        if (first < 3) hit3 += 1
+        if (first < 1) hit1 += 1
+        mrr += 1 / (first + 1)
+      }
+    }
+    const n = Math.max(1, subset.length)
+    return { hit1: hit1 / n, hit3: hit3 / n, hit10: hit10 / n, mrr: mrr / n, avgMs: timings.length > 0 ? elapsed / timings.length : undefined }
+  }
+
+  const reportLaneMetrics = (subset) => {
+    for (const mode of LANE_MODES) {
+      if (mode.lane === 'trigram' && !hasTrigram) continue
+      const m = metrics(subset, mode.lane)
+      console.log(
+        `    ${mode.name.padEnd(13)} hit@1 ${(m.hit1 * 100).toFixed(1).padStart(5)}%   hit@3 ${(m.hit3 * 100).toFixed(1).padStart(5)}%`
+        + `   hit@10 ${(m.hit10 * 100).toFixed(1).padStart(5)}%   MRR ${m.mrr.toFixed(3).padStart(6)}`
+        + `   avg ${m.avgMs === undefined ? '   n/a' : `${m.avgMs.toFixed(3)}ms`}`,
+      )
+    }
+  }
+
+  console.log(`\n== 车道 A/B（0.7/0.3） ==`)
+  console.log(`全部 ${String(scored.length)} 条`)
+  reportLaneMetrics(scored)
+  console.log(`中文/含 CJK ${String(zh.length)} 条`)
+  reportLaneMetrics(zh)
+  console.log(`纯拉丁 ${String(en.length)} 条（对照组）`)
+  reportLaneMetrics(en)
 
   // 四种配置共用同一双车道，只换融合
   const rankOf = (list, config) => {
@@ -192,8 +341,6 @@ async function main() {
     return lines
   }
 
-  const zh = scored.filter(c => c.isChinese)
-  const en = scored.filter(c => !c.isChinese)
   console.log(`\n== 全部 ${String(scored.length)} 条 ==`)
   for (const line of metricsFor(scored)) console.log(line)
   console.log(`\n== 中文/含 CJK ${String(zh.length)} 条 ==`)

@@ -767,6 +767,7 @@ export async function apply(ctx: Context, config: MagicContextDshConfig = {}): P
     writer: memoryWriter,
     profileWriter,
     vectorBackfill: lane.vectorBackfill,
+    trigramSync: lane.trigramSync,
     routeHealth,
     lastSessionRoute: () => lastSessionRoute,
     projects,
