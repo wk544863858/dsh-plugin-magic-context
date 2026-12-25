@@ -125,6 +125,13 @@ export interface MemoryRecallResult {
   /** The visible rows themselves (pre-budget), for forced-line rendering. */
   readonly eligibleRows: readonly MemoryRow[]
   /**
+   * Eligible rows suppressed from injection by decay scoring (still searchable
+   * and pointer-resolvable). Present only when scoring actually retired rows.
+   * Shadow projection uses this to distinguish a soft decay archive from a
+   * deleted/withdrawn row, which is absent from `eligibleRows` entirely.
+   */
+  readonly retiredIds?: readonly number[]
+  /**
    * Tag-shaped spans neutralized before injection (see
    * {@link countForgeableMarkup}). Cumulative over the rendered pool AND the
    * delta lines, because either can carry a forged boundary. Telemetry: absent
@@ -1193,6 +1200,7 @@ export function openMemoryBridge(options: MemoryBridgeOptions): MemoryBridge {
             currentMaxMemoryId,
             eligibleIds: rows.map(row => row.id),
             eligibleRows: rows,
+            ...retiredIds.size === 0 ? {} : { retiredIds: [...retiredIds] },
             // Only when it happened: an always-present 0 is noise in every recall row.
             ...neutralizedTags === 0 ? {} : { neutralizedTags },
             ...context,

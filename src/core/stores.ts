@@ -19,8 +19,9 @@ import type { MemoryFact } from './memory-categories.ts'
 import type { DomainKind } from './domains.ts'
 import { parseShareCategories, serializeShareCategories } from './domains.ts'
 import type { TagRecord, TagTarget, UsageRecord } from './types.ts'
+import { PREFIX_CACHE_V11_DDL } from './prefix-cache.ts'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 /** The m[0]/m[1] baseline identity for one session. */
 export interface BaselineState {
@@ -39,7 +40,10 @@ export interface BaselineState {
   /**
    * Magic Context's additive-memory watermark: memories with `id` above it are
    * rendered in m[1] (`<new-memories>`) instead of m[0], so a new memory never
-   * rebuilds the cached prefix. Frozen at every HARD rebuild.
+   * rebuilds the cached prefix. Established when the first baseline freezes an
+   * unfiltered recall pool, then retained across HARD rebuilds: the digest of
+   * a filtered recall covers only rows at or below this watermark, so advancing
+   * it without re-folding those rows would force another HARD on the next pass.
    */
   readonly maxMemoryId?: number
   /**
@@ -666,6 +670,15 @@ const MIGRATIONS: readonly Migration[] = [
         ALTER TABLE global_candidates ADD COLUMN suggested_domain TEXT;
         ALTER TABLE global_candidates ADD COLUMN suggestion_reason TEXT;
       `)
+    },
+  },
+  {
+    // v11: prefix-cache ledger. Additive and observational: existing delivery
+    // paths keep their semantics until the opt-in snapshots/overlay coordinator
+    // and the host byte guard are qualified together.
+    version: 11,
+    up: (db) => {
+      db.exec(PREFIX_CACHE_V11_DDL)
     },
   },
 ]

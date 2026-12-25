@@ -26,6 +26,7 @@ import {
 } from '../core/compartments.ts'
 import type { AdapterStores } from '../core/stores.ts'
 import type { Journal } from '../core/journal.ts'
+import type { PrefixCacheLedger } from '../core/prefix-cache.ts'
 import { REFERENCE_ANCHORS } from '../core/reference-seeds.ts'
 import type { PressurePolicy } from '../core/policy.ts'
 import type { LlmSeamMessage } from '../core/types.ts'
@@ -117,6 +118,8 @@ export interface HistorianDeps {
   readonly route?: { provider: string; model: string }
   /** Validation-period activity journal (optional). */
   readonly journal?: Journal
+  /** Observational cost ledger; failures never affect a digest. */
+  readonly cacheTelemetry?: PrefixCacheLedger
   /** Explicit wall-clock cap; default is `policy.historianTimeoutMs`, else 60s. */
   readonly timeoutMs?: number
   readonly now?: () => number
@@ -524,7 +527,7 @@ export const HISTORIAN_MERGE_INSTRUCTION = [
  * wall-clock budget so the run cannot outlive `timeoutMs`.
  */
 export async function callHistorian(
-  deps: Pick<HistorianDeps, 'policy' | 'llm' | 'logger' | 'route' | 'now' | 'journal' | 'timeoutMs' | 'profileCollect'>,
+  deps: Pick<HistorianDeps, 'policy' | 'llm' | 'logger' | 'route' | 'now' | 'journal' | 'timeoutMs' | 'profileCollect' | 'cacheTelemetry'>,
   input: {
     readonly sessionId: string
     readonly session: Parameters<typeof spanRequestMessages>[0]
@@ -616,6 +619,17 @@ export async function callHistorian(
     timeoutMs,
     ...merging ? { chunks: chunks.length } : {},
   }, input.sessionId)
+  const recordCost = (write: () => void): void => {
+    try { write() } catch { /* the digest must not depend on telemetry */ }
+  }
+  const costEvent = `historian:${input.sessionId}:${String(startedAt)}`
+  if (deps.cacheTelemetry !== undefined) {
+    recordCost(() => deps.cacheTelemetry!.recordPolicy({
+      eventId: `${costEvent}:start`, sessionId: input.sessionId, category: 'historian-run', choice: 'started',
+      reason: trigger, decidedAt: startedAt, ref: `${route.provider}/${route.model}`,
+      data: { nodes: input.nodes.length, tokens: spanTokens, chunks: chunks.length, merging, timeoutMs },
+    }))
+  }
   let terminal = false
   let attempts = 0
   let failure: Error | undefined
@@ -767,6 +781,14 @@ export async function callHistorian(
       },
       input.sessionId,
     )
+    if (deps.cacheTelemetry !== undefined) {
+      const durationMs = clock() - startedAt
+      recordCost(() => deps.cacheTelemetry!.recordPolicy({
+        eventId: `${costEvent}:done`, sessionId: input.sessionId, category: 'historian-run', choice: 'done',
+        reason: trigger, decidedAt: startedAt, effectiveAt: startedAt + durationMs, ref: `${route.provider}/${route.model}`,
+        data: { nodes: input.nodes.length, tokens: spanTokens, chunks: chunks.length, attempts, durationMs, occurredAt: clock() },
+      }))
+    }
     terminal = true
     return draft
   } catch (error) {
@@ -777,6 +799,14 @@ export async function callHistorian(
     // twice — lands here exactly once.
     if (!terminal) {
       terminal = true
+      if (deps.cacheTelemetry !== undefined) {
+        const durationMs = clock() - startedAt
+        recordCost(() => deps.cacheTelemetry!.recordPolicy({
+          eventId: `${costEvent}:failed`, sessionId: input.sessionId, category: 'historian-run', choice: 'failed',
+          reason: classifyFailure(error), decidedAt: startedAt, effectiveAt: startedAt + durationMs, ref: `${route.provider}/${route.model}`,
+          data: { nodes: input.nodes.length, tokens: spanTokens, chunks: chunks.length, attempts, stage, durationMs, occurredAt: clock() },
+        }))
+      }
       deps.journal?.error('historian', `historian run failed (${classifyFailure(error)}): ${reason}`, {
         phase: 'failed',
         ...baseData,
@@ -1054,4 +1084,3 @@ async function runHistorianExclusive(
     throw error
   }
 }
-

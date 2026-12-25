@@ -5,6 +5,7 @@
  */
 import type { JournalLevel } from '../core/journal.ts'
 import type { PressurePolicy } from '../core/policy.ts'
+import type { PrefixCacheMode } from '../core/prefix-cache.ts'
 
 export interface MagicContextDshConfig {
   /** Directory for the adapter's SQLite store. Defaults under ~/.local/share. */
@@ -239,6 +240,20 @@ export interface MagicContextDshConfig {
   /** §N§ tag registry retention (default 30 days; pruned once per mount). */
   tags?: {
     retentionDays?: number
+  }
+  /**
+   * Prefix-cache rollout. `audit` records/shadows without changing delivery;
+   * `enforce` is admitted only with a host byte guard that this build does not
+   * assume exists. The knobs below are cost trade-offs, not cache-hit targets.
+   */
+  prefixCache?: {
+    mode?: PrefixCacheMode
+    /** Planned rebase budget for accumulated tail overlays (estimated tokens). */
+    overlayBudgetTokens?: number
+    /** Maximum deferral of non-urgent prompts/tool definitions. */
+    maxNonUrgentChangeDelayMs?: number
+    /** Record zero-model-call counterfactual context costs. */
+    shadowCosts?: boolean
   }
   /** Pressure policy overrides; unset fields keep the defaults. */
   policy?: Partial<PressurePolicy>

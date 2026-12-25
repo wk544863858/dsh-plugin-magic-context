@@ -26,10 +26,12 @@ import {
   type MemoryUpdateLine,
 } from '../core/compartments.ts'
 import type { Journal } from '../core/journal.ts'
+import { createHash } from 'node:crypto'
 import type { MemoryFact } from '../core/memory-categories.ts'
 import { renderMemoryLine, type MemoryRow, type ProfileRecallResult } from '../core/memory-bridge.ts'
 import type { PassDecision, PressurePolicy } from '../core/policy.ts'
 import type { AdapterStores, BaselineState } from '../core/stores.ts'
+import type { PrefixCacheLedger } from '../core/prefix-cache.ts'
 import { errText } from '../core/types.ts'
 import { reclaimForEmergency } from './emergency.ts'
 import { runHistorian, type HistorianDeps, type HistorianLlm } from './historian.ts'
@@ -79,9 +81,14 @@ export interface ManagementPassInput {
   readonly route?: { provider: string; model: string }
   readonly contextWindow?: number
   /** The historian's seam; omitted disables historian firing (tests, hosts). */
-  readonly historian?: { readonly llm: HistorianLlm; readonly now?: () => number; readonly route?: { provider: string; model: string } }
+  readonly historian?: { readonly llm: HistorianLlm; readonly now?: () => number; readonly route?: { provider: string; model: string }; readonly cacheTelemetry?: PrefixCacheLedger }
   /** Validation-period activity journal (optional). */
   readonly journal?: Journal
+  /**
+   * Observational prefix-cache and functional-cost ledger. Writes are wrapped:
+   * telemetry can never change whether or how the baseline is delivered.
+   */
+  readonly cacheTelemetry?: PrefixCacheLedger
   /** Project memories to inject (already rendered, in MC render order). */
   readonly memories?: {
     readonly digest: string
@@ -107,8 +114,13 @@ export interface ManagementPassInput {
     readonly eligibleIds?: readonly number[]
     /** Visible rows themselves, for rendering the forced lines. */
     readonly eligibleRows?: readonly MemoryRow[]
-    /** The watermark to freeze when this pass performs a HARD rebuild. */
-    readonly maxMemoryId?: number
+  /**
+   * Current visible memory max reported by recall. Persisted only when the
+   * previous baseline has no watermark yet (the recalled pool was unfiltered);
+   * an existing watermark is retained because recall already used it to decide
+   * which rows belong to the digest and which ride `<new-memories>`.
+   */
+  readonly maxMemoryId?: number
   }
   /**
    * The non-additive change lane: Magic Context's `memory_mutation_log` delta
@@ -416,10 +428,15 @@ function refreshBaseline(
   const previous = input.stores.baselineState(input.sessionId)
   const routeChanged = previous !== undefined
     && (previous.provider !== input.route?.provider || previous.model !== input.route?.model)
+  // v10 wrote `""` for an empty pool; current recall uses SHA-1 of the empty
+  // list. Both name the same frozen set. Normalize only the legacy sentinel
+  // for comparison: a genuinely different non-empty pool still forces HARD.
+  const emptyMemoriesDigest = createHash('sha1').update('').digest('hex')
+  const canonicalMemoriesDigest = (digest: string): string => digest === '' ? emptyMemoriesDigest : digest
   const memoriesChanged = previous !== undefined
     && previous.memoriesDigest !== undefined
     && memories !== undefined
-    && previous.memoriesDigest !== memories.digest
+    && canonicalMemoriesDigest(previous.memoriesDigest) !== canonicalMemoriesDigest(memories.digest)
   // The external-writer signal: Magic Context bumps
   // `project_state.project_memory_epoch` when an external edit (or a domain
   // /identity change) invalidates a running session's snapshot. Both the m[0]
@@ -456,6 +473,18 @@ function refreshBaseline(
   // pass that has no mutation lane (bridge unavailable) from rewinding them.
   const frozenCursor = updates?.cursor ?? previous?.maxMemoryMutationId
   const frozenEpochFingerprint = updates?.projectEpochFingerprint ?? previous?.projectEpochFingerprint
+  // The recalled digest above was computed with the INCOMING watermark:
+  // undefined means every visible row entered the pool; a number means rows
+  // above it stayed in `<new-memories>`. Advancing the watermark to the current
+  // max on this HARD pass would claim those additions are in the pool even
+  // though neither the digest nor `memories.lines` included them. The next
+  // pass would then see a "changed" digest and immediately HARD rebuild again.
+  // Freeze the watermark that actually produced this digest. On a first /
+  // legacy baseline with no incoming watermark, every visible row was already
+  // in the pool, so freezing the current max is consistent.
+  const frozenMemoryWatermark = previous?.maxMemoryId === undefined
+    ? memories?.maxMemoryId
+    : previous.maxMemoryId
   const state: BaselineState = hard
     ? {
       sessionId: input.sessionId,
@@ -464,9 +493,8 @@ function refreshBaseline(
       ...input.route === undefined ? {} : { provider: input.route.provider, model: input.route.model },
       frozenAt: now,
       ...memories === undefined ? {} : { memoriesDigest: memories.digest },
-      // The watermark moves only on a HARD rebuild: everything written since
-      // the previous fold becomes part of the frozen m[0] pool here.
-      ...memories?.maxMemoryId === undefined ? {} : { maxMemoryId: memories.maxMemoryId },
+      // Never advance beyond the rows whose digest was actually frozen here.
+      ...frozenMemoryWatermark === undefined ? {} : { maxMemoryId: frozenMemoryWatermark },
       // WP8: the profile freeze. The digest recorded is the FOLD digest (every
       // active row), because this fold renders the whole profile and the next
       // pass's pool is exactly that set — recording the pool digest here would
@@ -503,8 +531,14 @@ function refreshBaseline(
     ? [...(profile?.lines ?? []), ...(profile?.newLines ?? [])]
     : profile?.lines ?? []
   const profileDeltaLines = hard ? [] : profile?.newLines ?? []
-  const block = renderBaseline({
-    now,
+  const renderInput = {
+    // A generation renders its age headers and decay tiers at its own frozen
+    // clock. Using wall time here made an otherwise identical m[0] drift at
+    // minute boundaries (and even change tiers while idle), rewriting the
+    // early baseline node and invalidating the provider prefix. A HARD pass
+    // freezes at `now`; a soft pass keeps the previous freeze point. The live
+    // clock is still used below for the zero-cost counterfactual estimate.
+    now: hard ? now : previous?.frozenAt ?? now,
     baseline: sets.baseline,
     delta: sets.delta,
     memories: memories?.lines ?? [],
@@ -519,7 +553,8 @@ function refreshBaseline(
     // Otherwise the pending (post-cursor) changes render in m[1].
     ...hard || updates === undefined ? {} : { memoryUpdates: updates.updates },
     budgetTokens: input.policy.baselineTokens,
-  })
+  } as const
+  const block = renderBaseline(renderInput)
   if (block.length === 0) return false
 
   // The baseline rides the first ordinary user node — never a compaction
@@ -529,6 +564,69 @@ function refreshBaseline(
   // card it correlates by `source.kind === 'compact-checkpoint'` + compactionId.
   const target = nodes.find(node => node.role === 'user' && node.sourceKind !== 'compact-checkpoint')
   if (target === undefined) return false
+  const recordTelemetry = (write: () => void): void => {
+    try { write() } catch { /* observational only: baseline delivery must never depend on it */ }
+  }
+  const hardReasons = [
+    ...previous === undefined ? ['first-baseline'] : [],
+    ...routeChanged ? ['route-changed'] : [],
+    ...memoriesChanged ? ['memory-digest-changed'] : [],
+    ...epochChanged ? ['project-epoch-changed'] : [],
+    ...cursorUpgrade ? ['mutation-cursor-upgrade'] : [],
+    ...profileChanged ? ['profile-digest-changed'] : [],
+  ]
+  const telemetry = input.cacheTelemetry
+  if (telemetry !== undefined) {
+    const eventKey = `${input.sessionId}:${String(now)}:${String(target.seq)}`
+    const identical = baselineBlockOf(target.text) === block
+    recordTelemetry(() => telemetry.recordPolicy({
+      eventId: `baseline:${eventKey}`,
+      sessionId: input.sessionId,
+      epoch: hard ? (previous?.epoch ?? 0) + 1 : previous?.epoch,
+      category: 'baseline-refresh',
+      choice: identical ? 'noop-identical' : hard ? 'hard' : 'soft',
+      reason: identical ? 'byte-identical' : hard ? hardReasons.join(',') : 'delta-changed',
+      decidedAt: now,
+      ref: `seq:${String(target.seq)}`,
+      data: {
+        reasons: hardReasons,
+        bytes: block.length,
+        estTokens: estimateTokens(block),
+        memories: { rows: memories?.lines.length ?? 0, newRows: memories?.newLines?.length ?? 0 },
+        profile: { rows: profile?.rows.length ?? 0, newRows: profile?.newRows?.length ?? 0 },
+        compartments: { baseline: sets.baseline.length, delta: sets.delta.length },
+      },
+    }))
+    recordTelemetry(() => telemetry.transition({
+      sessionId: input.sessionId,
+      epoch: hard ? (previous?.epoch ?? 0) + 1 : previous?.epoch,
+      kind: 'baseline.render',
+      reason: identical ? 'unchanged' : hard ? `hard:${hardReasons.join(',')}` : 'soft:delta-changed',
+      at: now,
+      data: { estimatedTokens: estimateTokens(block), mode: hard ? 'hard' : 'soft' },
+    }))
+    // Zero-model-cost counterfactual: keep the current inputs but evaluate the
+    // age/tier clock at the existing freeze point. This is what a frozen
+    // snapshot would retain until a planned rebase, versus live decay today.
+    const frozenEstimate = estimateTokens(block)
+    const liveEstimate = estimateTokens(renderBaseline({ ...renderInput, now }))
+    const overlayLines = [
+      ...(memories?.newLines ?? []),
+      ...(profile?.newLines ?? []),
+    ]
+    recordTelemetry(() => telemetry.recordShadowCost({
+      attemptId: `shadow:render:${eventKey}`,
+      sessionId: input.sessionId,
+      epoch: hard ? (previous?.epoch ?? 0) + 1 : previous?.epoch,
+      at: now,
+      actualSnapshotTokens: frozenEstimate,
+      actualOverlayTokens: overlayLines.length === 0 ? 0 : estimateTokens(overlayLines.join('\n')),
+      actualTotalEstimate: frozenEstimate,
+      compressedCounterfactualTokens: liveEstimate,
+      duplicateOverlayTokens: 0,
+      frozenOverheadTokens: Math.max(0, frozenEstimate - liveEstimate),
+    }))
+  }
   if (baselineBlockOf(target.text) === block) {
     // Byte-identical: no durable mutation, no priced bust (MC's defer pass).
     if (state.nodeSeq !== target.seq || state.updatedAt !== previous?.updatedAt) {
@@ -780,6 +878,7 @@ export function runManagementPass(input: ManagementPassInput): ManagementPassRes
         ...input.journal === undefined ? {} : { journal: input.journal },
         ...input.historian.route === undefined ? {} : { route: input.historian.route },
         ...input.historian.now === undefined ? {} : { now: input.historian.now },
+        ...input.historian.cacheTelemetry === undefined ? {} : { cacheTelemetry: input.historian.cacheTelemetry },
         ...input.profileCollect === undefined ? {} : { profileCollect: input.profileCollect },
       }
       void runHistorian(deps, {

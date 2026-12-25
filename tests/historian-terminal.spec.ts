@@ -22,6 +22,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, {
@@ -51,6 +52,7 @@ import {
 import { spanRequestMessages, type SurfaceNode } from '../src/dsh/seams.ts'
 import type { Journal, JournalKind, JournalLevel } from '../src/core/journal.ts'
 import { DEFAULT_POLICY } from '../src/core/policy.ts'
+import { PrefixCacheLedger } from '../src/core/prefix-cache.ts'
 import { answerLlm, hangingLlm, scriptLlm } from './helpers/llm-fake'
 
 const SESSION = 'mc-historian-terminal-session'
@@ -139,6 +141,7 @@ interface UnitDeps {
   journal: Journal
   timeoutMs?: number
   now?: () => number
+  cacheTelemetry?: PrefixCacheLedger
 }
 
 function baseDeps(llm: HistorianLlm, journal: Journal, extra: Partial<UnitDeps> = {}): UnitDeps {
@@ -191,6 +194,36 @@ describe('historian terminal events (unit)', () => {
     expect(options()?.provider).toBe('mock-historian')
     expect(options()?.purpose).toBe('compaction')
     expect(JSON.stringify(options()?.messages)).toContain('HISTORIAN')
+  })
+
+  it('cost ledger records start and done, and a failing ledger never fails the digest', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mc-historian-cost-'))
+    const stores = openStores(dir)
+    const ledger = new PrefixCacheLedger(stores.dbPath)
+    try {
+      const draft = await callHistorian(
+        baseDeps(answerLlm(digest()).llm as HistorianLlm, recordingJournal([]), { cacheTelemetry: ledger }),
+        { sessionId: SESSION, session: SESSION_STUB, nodes: NODES },
+      )
+      expect(draft.importance).toBe(77)
+      const db = new DatabaseSync(stores.dbPath, { readOnly: true })
+      try {
+        const rows = db.prepare("SELECT choice,reason,data_json FROM policy_events WHERE session_id=? AND category='historian-run' ORDER BY effective_at").all(SESSION) as Array<{ choice: string; reason: string; data_json: string }>
+        expect(rows.map(row => row.choice)).toEqual(['started', 'done'])
+        expect(rows[0]?.reason).toBe('automatic')
+        expect(JSON.parse(rows[1]!.data_json)).toMatchObject({ nodes: 2, chunks: 1, attempts: 1 })
+      } finally { db.close() }
+      const broken = { recordPolicy: () => { throw new Error('disk full') } } as unknown as PrefixCacheLedger
+      const survived = await callHistorian(
+        baseDeps(answerLlm(digest({ importance: 66 })).llm as HistorianLlm, recordingJournal([]), { cacheTelemetry: broken }),
+        { sessionId: SESSION, session: SESSION_STUB, nodes: NODES },
+      )
+      expect(survived.importance).toBe(66)
+    } finally {
+      ledger.close()
+      stores.close()
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 })
+    }
   })
 
   it('timeout: a seam that never settles still lands one failed row and aborts the seam', async () => {

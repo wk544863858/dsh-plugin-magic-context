@@ -21,8 +21,10 @@
  *     `/mc-telemetry/events` SSE stream (falling back to one
  *     `/mc-telemetry/summary` read) and renders adapter state plus the most
  *     recent journal events. Collapsed it is a small pill; clicking it opens the
- *     detail panel. The overlay layer is click-through, so the pill opts back
- *     into pointer events itself. Nothing here is a credential or a message
+ *     detail panel — a dialog portaled to the document body and placed with CSS
+ *     anchor positioning, the same mechanism as the shell's own composer
+ *     statistics dialogs. The overlay layer is click-through, so the pill opts
+ *     back into pointer events itself. Nothing here is a credential or a message
  *     body: only the trimmed telemetry the Host route already exposes.
  *
  *  2. The Plugins page settings card for the row's `magic-context-dsh` settings
@@ -46,7 +48,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-plugin-magic-context',
   factory: (require) => {
     const React = require('react')
-    const { useEffect, useRef, useState } = React
+    const { useEffect, useId, useRef, useState } = React
     const el = React.createElement
 
     /* ------------------------------------------------------------------ *
@@ -136,6 +138,25 @@ window.__ModuleLoader__.load({
     const Switch = typeof ui.Switch === 'function' ? ui.Switch : undefined
     /** The official dark tooltip bubble (side top, 200ms delay) — same skin as the context meter's. */
     const Tooltip = typeof ui.Tooltip === 'function' ? ui.Tooltip : undefined
+
+    /**
+     * `createPortal` from the shell's platform `react-dom` module (same static
+     * table that provides `react`). The dialog needs it: the docked composer
+     * keeps its own compositor layer, which makes it the containing block for
+     * fixed-position descendants, so a fixed panel rendered inside the dock
+     * slot would be positioned against the composer box instead of the viewport.
+     * The shell's own stat dialogs portal to the body for exactly this reason.
+     */
+    let createPortal
+    try {
+      const reactDom = require('react-dom')
+      createPortal = reactDom !== null && typeof reactDom === 'object' && typeof reactDom.createPortal === 'function'
+        ? reactDom.createPortal
+        : undefined
+    } catch (error) {
+      /* `react-dom` missing from the module table — the dialog then renders inline */
+      createPortal = undefined
+    }
 
     /* ------------------------------------------------------------------ *
      * The editable settings surface
@@ -1549,36 +1570,66 @@ window.__ModuleLoader__.load({
     // `noiseLine`) stays — the pill's expanded panel still renders journal
     // rows with it.
 
-    /** Where the expanded panel opens when the pill cannot be measured. */
-    const PANEL_FALLBACK_ANCHOR = { right: 12, bottom: 44, maxHeight: 400 }
+    /* ------------------------------------------------------------------ *
+     * Dialog placement — the shell's own mechanism
+     * ------------------------------------------------------------------ */
 
     /**
-     * Anchor the panel just above and right-aligned with the pill.
+     * The expanded panel is a dialog portaled to the document body and placed
+     * with CSS anchor positioning — the mechanism the shell's composer
+     * statistics dialogs use (`ui-chat` StatsPills/`useStatDialog`): the pill
+     * wrapper carries a unique `anchor-name`, the portaled panel carries the
+     * matching `position-anchor`, and the anchor insets open it above the pill
+     * with their left edges aligned (the shell's stat dialogs open
+     * left-aligned to their trigger), 8px apart, inside the layout viewport's
+     * 12px frame insets.
      *
-     * The panel is `position: fixed` on purpose: the status bar sits inside the
-     * composer, whose scroll/overflow containers would otherwise clip a panel
-     * opened upward. Measuring the pill keeps it attached to whichever seat
-     * rendered it, and the values are clamped so the panel cannot leave the
-     * viewport.
+     * Placement lives in this injected stylesheet rather than inline styles
+     * because `anchor()` insets are ordinary CSS, and the sheet doubles as the
+     * no-anchor degrade: a browser without anchor positioning (or a
+     * deployment whose module table lacks `react-dom`, which portals need)
+     * keeps the same panel at the viewport corner above the dock.
+     *
+     * The surface skin mirrors the shell's `stat-dialog.module.css`: the
+     * `MenuSurface` material tokens (`--dsw-specific-menu`, backdrop filter,
+     * `--dsw-radius-lg`, the prominent elevation with its stroke color) and
+     * the scrollbar tokens, each with the previous hand value as a fallback
+     * for a shell that lacks the token.
      */
-    function anchorAbove(node) {
-      if (node === null || node === undefined || typeof node.getBoundingClientRect !== 'function' || typeof window === 'undefined') {
-        return PANEL_FALLBACK_ANCHOR
-      }
-      try {
-        const rect = node.getBoundingClientRect()
-        const viewportHeight = typeof window.innerHeight === 'number' ? window.innerHeight : 0
-        const viewportWidth = typeof window.innerWidth === 'number' ? window.innerWidth : 0
-        const bottom = Math.max(8, viewportHeight - rect.top + 8)
-        return {
-          right: Math.max(8, viewportWidth - rect.right),
-          bottom,
-          maxHeight: Math.max(160, Math.min(480, viewportHeight - bottom - 8)),
-        }
-      } catch (error) {
-        return PANEL_FALLBACK_ANCHOR
-      }
-    }
+    const PANEL_STYLE_ID = 'magic-context-panel-styles'
+    const PANEL_CSS = [
+      '.mc-stat-panel{',
+      'position:fixed;z-index:1100;box-sizing:border-box;margin:0;cursor:default;',
+      'top:auto;left:auto;right:12px;bottom:44px;',
+      'max-height:calc(100dvh - 56px);',
+      'height:fit-content;min-height:0;',
+      'overflow-x:hidden;overflow-y:auto;',
+      '--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);',
+      '--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2);',
+      '--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);',
+      'width:352px;max-width:calc(100vw - 24px);',
+      'padding:12px 14px 10px;',
+      'border:0;',
+      'border-radius:var(--dsw-radius-lg, 12px);',
+      'background:var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, rgba(24,24,27,.97)));',
+      'backdrop-filter:var(--dsw-menu-backdrop-filter);',
+      'box-shadow:var(--dsw-elevation-prominent, 0 12px 32px rgba(0,0,0,.22));',
+      'color:var(--dsw-alias-label-primary, #e6e6e6);',
+      'font:12px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;',
+      '}',
+      '@supports (anchor-name: --mc-anchor){',
+      '.mc-stat-panel{',
+      'position-area:none;',
+      'top:max(12px, var(--dsh-frame-overlay-top, 12px));',
+      'bottom:calc(anchor(top) + 8px);',
+      'left:anchor(left);',
+      'right:12px;',
+      'max-height:calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)));',
+      'align-self:end;',
+      'justify-self:safe start;',
+      '}',
+      '}',
+    ].join('')
 
     /**
      * The telemetry pill.
@@ -1609,9 +1660,11 @@ window.__ModuleLoader__.load({
       const summaryUrl = telemetryUrl(SUMMARY_URL, sessionId)
       const [state, setState] = useState({ status: 'connecting', summary: null, recent: [] })
       const [open, setOpen] = useState(false)
-      const [anchor, setAnchor] = useState(null)
       const [hovered, setHovered] = useState(false)
-      const pillRef = useRef(null)
+      // The dialog's CSS anchor identity, shared by the pill wrapper (below)
+      // and the portaled panel — the shell's `useStatDialog` pattern: a
+      // `useId` sanitized into a custom-property name.
+      const anchorName = '--mc-badge-' + useId().replace(/[^\w-]/g, '')
       // Computed here (not down with the other render-time values) because the decay
       // timer below has to know whether the badge is currently red.
       const recentErrors = countRecentErrors(state.recent, Date.now())
@@ -1730,9 +1783,20 @@ window.__ModuleLoader__.load({
       // the user is looking at: a pointer press outside it, Escape, or the
       // window losing focus. Both surfaces carry `data-mc-surface` (the panel is
       // `position: fixed`, so hit-testing its box would be fragile).
+      //
+      // The extra capture-phase `click` mirrors the shell's `useStatDialog`:
+      // keyboard activation of a sibling control fires click without
+      // pointerdown, and the capture phase lets this dialog close before the
+      // sibling's own dialog opens, so the two never stack.
       useEffect(() => {
         if (!open) return undefined
         const onPointerDown = (event) => {
+          const target = event === null || event === undefined ? null : event.target
+          const inside = target !== null && target !== undefined
+            && typeof target.closest === 'function' && target.closest('[data-mc-surface]') !== null
+          if (!inside) setOpen(false)
+        }
+        const onClick = (event) => {
           const target = event === null || event === undefined ? null : event.target
           const inside = target !== null && target !== undefined
             && typeof target.closest === 'function' && target.closest('[data-mc-surface]') !== null
@@ -1743,10 +1807,12 @@ window.__ModuleLoader__.load({
         }
         const onWindowBlur = () => setOpen(false)
         document.addEventListener('pointerdown', onPointerDown, true)
+        document.addEventListener('click', onClick, true)
         document.addEventListener('keydown', onKeyDown, true)
         window.addEventListener('blur', onWindowBlur)
         return () => {
           document.removeEventListener('pointerdown', onPointerDown, true)
+          document.removeEventListener('click', onClick, true)
           document.removeEventListener('keydown', onKeyDown, true)
           window.removeEventListener('blur', onWindowBlur)
         }
@@ -1807,13 +1873,10 @@ window.__ModuleLoader__.load({
       const pillCore = el('button', {
         type: 'button',
         'data-mc-surface': '1',
-        ref: pillRef,
         'aria-label': tipText,
+        'aria-haspopup': 'dialog',
         'aria-expanded': open,
-        onClick: () => {
-          if (!open) setAnchor(anchorAbove(pillRef === null || pillRef === undefined ? null : pillRef.current))
-          setOpen((value) => !value)
-        },
+        onClick: () => { setOpen((value) => !value) },
         // The official pill's hover/open skin, driven by state: an injected
         // :hover rule kept losing to (or sticking past) the inline styles, so
         // the background is computed here instead — same token, no specificity.
@@ -1867,20 +1930,19 @@ window.__ModuleLoader__.load({
         ? el(Tooltip, { label: tipText, side: 'top', delayMs: 200, disabled: open }, pillCore)
         : pillCore
 
-      const place = anchor === null ? PANEL_FALLBACK_ANCHOR : anchor
-
       if (!open) {
         return placement === 'overlay'
-          ? el('div', { style: { position: 'fixed', right: 12, bottom: 10, zIndex: 40, pointerEvents: 'none' } }, pill)
+          ? el('div', { style: { position: 'fixed', right: 12, bottom: 10, zIndex: 40, pointerEvents: 'none', anchorName } }, pill)
           // Dock entry root: shrink-wraps the pill (like the neighbouring stat
-          // pills' anchor) and inherits the dock row's 12/20 text tier, so the
-          // fixed-position panel measures the pill and the row stays one line.
+          // pills' anchor) and inherits the dock row's 12/20 text tier, and its
+          // `anchorName` makes this wrapper the dialog's CSS anchor.
           : el('div', {
             style: {
               display: 'inline-flex',
               alignItems: 'center',
               minWidth: 0,
               pointerEvents: 'auto',
+              anchorName,
               fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 1px)',
               lineHeight: 'calc(20px + var(--dsh-content-font-delta-secondary, 0px))',
             },
@@ -2009,23 +2071,17 @@ window.__ModuleLoader__.load({
 
       const panel = el('div', {
         'data-mc-surface': '1',
+        className: 'mc-stat-panel',
+        role: 'dialog',
+        'aria-label': 'Magic Context',
         style: {
-          position: 'fixed',
-          right: place.right,
-          bottom: place.bottom,
-          zIndex: 60,
+          // Placement AND skin live in the injected `.mc-stat-panel`
+          // stylesheet (the shell's dialogs keep their panel CSS in
+          // `dialogCss.panel` the same way); this inline `position-anchor`
+          // binds the dialog to this badge's pill wrapper, and `pointerEvents`
+          // re-arms the overlay-fallback's click-through wrapper.
+          positionAnchor: anchorName,
           pointerEvents: 'auto',
-          width: 352,
-          maxWidth: 'calc(100vw - 24px)',
-          maxHeight: place.maxHeight,
-          overflowY: 'auto',
-          padding: '12px 14px 10px',
-          borderRadius: 12,
-          border: '1px solid var(--dsw-alias-border-secondary, rgba(127,127,127,.3))',
-          background: 'var(--dsw-alias-bg-layer-1, rgba(24,24,27,.97))',
-          color: 'var(--dsw-alias-label-primary, #e6e6e6)',
-          boxShadow: '0 12px 32px rgba(0,0,0,.22)',
-          font: '12px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
         },
       }, [
         el('div', { key: 'head', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } }, [
@@ -2051,20 +2107,29 @@ window.__ModuleLoader__.load({
         }, t('records.foot')),
       ])
 
+      // The dialog leaves the dock — and the composer's fixed-position
+      // containing block — by portaling to the document body, like the shell's
+      // stat dialogs. Without `react-dom` it renders inline and the
+      // stylesheet's no-anchor branch keeps it at the viewport corner.
+      const panelNode = createPortal !== undefined && typeof document !== 'undefined'
+        ? createPortal(panel, document.body)
+        : panel
+
       return placement === 'overlay'
         ? el('div', {
-          style: { position: 'fixed', right: 12, bottom: 10, zIndex: 40, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', pointerEvents: 'none' },
-        }, [panel, pill])
+          style: { position: 'fixed', right: 12, bottom: 10, zIndex: 40, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', pointerEvents: 'none', anchorName },
+        }, [panelNode, pill])
         : el('div', {
           style: {
             display: 'inline-flex',
             alignItems: 'center',
             minWidth: 0,
             pointerEvents: 'auto',
+            anchorName,
             fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 1px)',
             lineHeight: 'calc(20px + var(--dsh-content-font-delta-secondary, 0px))',
           },
-        }, [panel, pill])
+        }, [panelNode, pill])
     }
 
     /**
@@ -2134,6 +2199,24 @@ window.__ModuleLoader__.load({
       // every call, so these thunks follow a switch without being re-created.
       const t = ctx.locale.bind(LOCALE_NS)
       const telemetryLabel = () => t('label.telemetry')
+
+      // The dialog's placement stylesheet (see `PANEL_CSS`). One idempotent
+      // <style> per document; the disposer removes it so an unload leaves
+      // nothing behind.
+      ctx.effect(() => {
+        if (typeof document === 'undefined') return
+        let tag = document.getElementById(PANEL_STYLE_ID)
+        if (tag === null) {
+          tag = document.createElement('style')
+          tag.id = PANEL_STYLE_ID
+          tag.textContent = PANEL_CSS
+          document.head.appendChild(tag)
+        }
+        return () => {
+          if (tag !== null) tag.remove()
+          tag = null
+        }
+      }, 'magic-context: dialog placement styles')
 
       ctx.effect(() => {
         let overlayOff

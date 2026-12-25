@@ -112,6 +112,10 @@ npm run build     # tsc → lib/ (multi-file ESM) + browser half copied to lib/c
 dsh plugin --profile desktop add <path to this repo>   # the CLI ships with the app; the spec can be a Git URL, a local path, or a registry version
 ```
 
+For local hot reload with a `link:` checkout, see
+[Develop with hot reload](docs/dev-hot-reload.md) in the source repository. That
+development-only script and document are not included in the published package.
+
 Installing does three things: `pnpm add` into the profile (`link:` for local paths),
 appends the package name to `dsh.profile.bundles`, and the loader composes it. **Desktop
 has HMR → takes effect immediately** (no restart; running sessions start tagging right
@@ -135,6 +139,223 @@ away).
 
 Uninstall / disable: disable the bundle on the GUI Plugins page (writes `disabled` into
 the profile patch), or `dsh plugin --profile desktop remove dsh-plugin-magic-context`.
+
+## Prefix-cache audit ledger (schema v11)
+
+The v11 migration adds an observational ledger without changing prompt delivery.
+With the default `prefixCache.mode: "audit"`, the adapter listens to the host's
+documented `llm/stream` waterfall, records the assembled options fingerprint and
+the usage chunk of each attempt. This is provider-neutral evidence, not proof of
+provider-ready bytes; attempts are labelled `options-*`, and the first observed
+attempt is `unverifiable`. `mode: "off"` disables the listener. This build has no
+host outbound byte guard, so configuring `enforce` logs a warning and stays in
+audit. The ledger adds no model call and changes no compression threshold or
+memory-selection rule; the baseline bookkeeping fixes under upgrade
+compatibility below prevent spurious rewrites of the early prompt node.
+
+The ledger also has APIs and tables for immutable snapshots and overlays,
+policy decisions/exposures, zero-model-call shadow cost estimates and functional
+outcome labels. In audit mode each baseline render records why it refreshed or
+was skipped, and estimates frozen-clock versus live-decay block sizes without
+changing the wire. These are token estimates, not provider billing. Canary
+outcomes require real evaluation runs, and strict snapshot delivery remains
+disabled until its host byte guard exists. In a source checkout, read the local
+ledger with `npm run cache:report -- --db PATH [--session ID] [--days N] [--json]`
+(local tooling under `scripts/` is not included in the published package). Late
+usage stays pending and permanently missing telemetry stays unknown; neither is
+counted as a cache miss or allowed to distort token-rate arithmetic. See
+`src/core/prefix-cache.ts` for the protocol and accounting.
+
+The ledger's projection state machine is also implemented and tested: snapshot
+installation records exactly which semantic memory versions were materialized;
+ordinary corrections/retirements coalesce into one immutable overlay batch;
+retrying preparation returns the identical bytes; confirming a batch atomically
+advances the visible heads; and any pending hard invalidation requires a new
+epoch, where pending changes are baked into the snapshot and never replayed.
+This state machine is not yet wired to the sending path. In short, this version
+is an audit/shadow release: strict immutable delivery is not enabled, `enforce`
+is not available without a host byte guard, and no caching saving may be claimed
+for overlays. What is actually measured is the existing baseline mechanism below.
+
+Shadow projection planning is wired to real recall observations without
+changing delivery. On each execute-band pass the adapter converts the
+authoritative `eligibleRows` it just recalled into lane-qualified semantic
+memories (decay-archived rows are soft retirements; a row missing from the
+authority view is a hard retirement). A pure, in-process `ShadowProjectionTracker`
+seeds a per-session view, then reports `append` plans for ordinary
+assert/correct/restore/retire changes with estimated overlay tokens and whether
+they fit `prefixCache.overlayBudgetTokens`. The budget applies to the accumulated
+tail of the current shadow epoch: a batch that would push that tail past the
+budget is planned as a `rebase` with `trigger: 'overlay-budget'` (epoch + 1,
+`hardChanges: 0`, fresh tail) instead of an over-budget `append`; a hard
+invalidation plans a `rebase` with `trigger: 'hard-invalidation'`. It renders
+overlay text transiently only to measure its size and hash; the ledger stores counts and hashes in
+`cache_transitions(kind='shadow.projection')`, never memory contents. It never
+edits request options or baseline bytes. Shadow state is intentionally not
+restored from production projection tables and resets on remount/restart, where
+the next execute pass seeds it again. The report exposes these plans under
+`shadowProjection`; they are counterfactual cost evidence, not proof that an
+overlay was sent. `budgetRebases` and `hardRebases` classify new rebase rows by
+their recorded trigger; `maxTailEstTokens` and `cumulativeTailRows` cover only
+rows written with the cumulative-tail fields. Rows written by earlier shadow
+builds are counted as `legacySingleBatchRows` and keep their original single-batch
+`withinBudget` flag; they are never reclassified as cumulative-budget passes.
+
+### Validation snapshot and known limits (audit/shadow only)
+
+Local desktop telemetry was recorded read-only from the v11 ledger while a local
+prerelease shadow build of 0.11.5 was running. The snapshot below is a
+point-in-time audit sample, not a promise for other routes or providers; the live
+ledger keeps growing, and the analysis session itself generated additional real
+calls while the snapshot was taken.
+
+- **Measured conversation usage (2026-12-25 14:00:44 CST):** 2,710 conversation
+  attempts: 2,684 with complete observed usage, 10 pending (open attempts without
+  a usage sample yet, mostly stale after development-time remounts), and 16
+  `unknown_breakdown` attempts whose provider usage row lacks input or cache-read
+  fields. Uncached input was 10,119,653 tokens and cache reads were 539,992,128
+  tokens, a weighted read rate of 98.16% on observed rows only. Neither pending
+  nor unknown usage is counted as a miss or enters token arithmetic.
+- **The existing baseline still has cold-call cost.** The shadow build did not
+  change sent bytes, so real-traffic cache behavior remained the baseline
+  behavior. Thirty-five hard/soft baseline writes were recorded (10 hard, 25
+  soft). The first observed same-session call after each write sums to 4,313,847
+  uncached input tokens and 821,376 cache reads, about 42.6% of all uncached
+  conversation input in this snapshot. This is a temporal association, not
+  per-token causation: provider expiry, tool-list changes, queued messages and
+  one follow-up 4.5 hours after its write can contribute. Repeated soft
+  `delta-changed` refreshes still dominate the cold cost: one session alone had
+  15 baseline writes. This is the cost the unwired overlay protocol is meant to
+  address; none of it is removed by this audit/shadow version.
+- **Recovery is observed per trace, not guaranteed in one call.** New sessions
+  doing a HARD first-baseline warmed up over several calls rather than hitting
+  immediately. A soft refresh at 15:15:08 preceded a call with 177,366 uncached
+  input tokens against 17,280 cache reads (8.88% cached); the next call reached
+  95.1% and later calls of that session settled near 99%. Another soft refresh
+  showed 22.3% cached on its first call and 87.1% on the next observed call,
+  with no further sample before this snapshot. Individual traces are not an SLO.
+- **Shadow plans recorded before the cumulative-budget fix: 9 seeds, 14 appends,
+  0 rebases, 117 ordered changes, 0 hard changes.** Estimated per-batch overlay
+  sizes summed to 18,146 tokens (largest single batch 3,086 tokens against the
+  default 2,048). Three appends were flagged over the single-batch budget
+  (2,438, 2,165 and 3,086 tokens). Moreover, summing the batches since each seed
+  shows accumulated tails exceeded the budget in several runs (5,432 and 5,506
+  tokens for two mounts of one session; 2,536 for another), even when the later
+  individual batches were still flagged `withinBudget: true`. Those rows come
+  from the earlier single-batch shadow semantics and the report counts them as
+  legacy rows. The source now tracks the accumulated epoch tail and plans a
+  `rebase` with `trigger: 'overlay-budget'` when adding a batch would cross the
+  budget; lowering the budget below the existing tail triggers on the next
+  change, and any rebase resets the tail. Real traffic on a default build has not
+  yet exercised this new path. Cumulative crossing, tail reset, lowered budget,
+  hard invalidation reset, malformed observations and telemetry failures are
+  exercised by deterministic tests in `tests/prefix-cache.spec.ts` and
+  `tests/shadow-projection-wiring.spec.ts`; passing them is not evidence that
+  strict delivery or an overlay guard exists.
+- **Assembled-options extension is not provider-hit proof.** In the same audit a
+  call classified `options-extend` returned only 44.9% cached once and the next
+  call recovered; the ledger cannot attribute that partial hit to the plugin or
+  to the provider. Tool-list changes (`changed:tools`) and landing queued
+  messages can also produce cold calls unrelated to a baseline refresh. The
+  report's phase and mount numbers are temporal associations, never sole-cause
+  claims or billing data.
+- **Unknown usage stays unknown, pending is separate.** An attempt whose stream
+  is still open can be reported as `pending` before its usage chunk arrives and
+  settle on a later report; an open attempt can also remain stale after an
+  interruption. Finished attempts without a usable usage sample are permanently
+  `unknown`; the snapshot's 16 unknown conversation attempts all had a sample
+  with missing fields (`unknown_breakdown`), including failed zero-token calls.
+  Neither category contributes tokens or counts as a cache miss. No model- or
+  route-specific workaround is applied; hit rates are reported only for complete
+  observed rows.
+
+Audit telemetry also records each pressure scheduling decision (`execute` or
+`defer`, with reason, pressure, actual/assumed window and reported token split)
+and each Historian run's start plus terminal outcome, attempts, processed
+tokens/nodes and duration. These are observational policy events; they never
+change thresholds, delay a Historian call or block a model request.
+
+For opt-in functional evaluation, `scoreCanaryAnswer` deterministically labels
+synthetic marker answers as `latest`, `stale`, `retracted-used` or `missing`.
+It records only the label, score, scorer version, arm and scenario reference;
+the answer and marker text never enter `outcome_labels`. The scorer does not
+invoke a model or schedule paid evaluations by itself.
+
+Upgrade compatibility: v10 stored an empty memory-pool digest as `""`, while
+current recall hashes the empty pool with SHA-1. Baseline comparison now treats
+those two as the same empty set and records the canonical digest on the next
+soft pass. A non-empty pool change still forces HARD.
+
+Additive memory bookkeeping: recall computes its pool digest with the previously
+stored watermark and returns newer rows separately as `<new-memories>`. A HARD
+rebuild caused by something else (route, project epoch, a pooled rewrite) used
+to advance that watermark to the current maximum even though those newer rows
+were never in the digest. The next recall then moved them into the pool, changed
+the digest, and forced a second HARD rebuild. A HARD pass now retains the
+watermark that actually produced its digest; only a baseline with no watermark
+yet stamps the current maximum, because its first recall pool was unfiltered.
+Ordinary additions therefore remain in the additive overlay even when an
+unrelated HARD trigger fires, and a pooled-row rewrite still forces HARD as
+before.
+
+Render clock: within a generation, baseline age headers and decay-tier choices
+are rendered at that generation's `frozenAt`. A soft refresh used to render at
+wall time, so an untouched m[0] could change from `0m ago` to `1m ago` or decay a
+tier while idle, rewrite the early user node, and invalidate the provider
+prefix. The live clock is still evaluated for the zero-model-cost shadow
+counterfactual, which now compares the actually delivered frozen render with
+the size it would have under live decay. A HARD rebuild starts a new generation
+and renders at its own freeze time; changed content, budgets, or an explicit
+new compartment still produce a soft refresh because their bytes differ.
+
+The cache report lists auxiliary usage (`compaction`, `auto-review`, etc.)
+separately from conversation so auxiliary token spend is never hidden or added
+to the primary hit rate.
+
+Restart continuity: `observer_heads` stores only hashes and byte lengths for
+the stable sections and each ordered message of the most recent observed call
+per session/purpose. After a restart the first call can be classified against
+that persisted fingerprint (`options-extend`, `options-identical` or
+`options-changed` with the earliest section/message index). No prompt, tool
+schema, generation setting or message text is stored in this table, and the
+relation remains assembled-options evidence rather than a provider byte proof.
+
+The report groups actual conversation usage by position after the last recorded
+hard/soft baseline write in the same session (`after-hard#1`, `#2`, `#3`, later),
+with tokens and weighted rates. Each group names its `sessionId` and the
+1-based `baselineWriteIndex` within that session, so unrelated sessions and
+successive writes never merge into one phase. It also shows the first following
+main call's delay and token split. This is a temporal association, not proof
+that the baseline write solely caused every uncached token; provider expiry,
+history compaction, and other prefix changes can contribute. Calls with no
+preceding recorded write are reported separately rather than assigned to a
+baseline event.
+
+`usageByAdapterMount` splits observed conversation usage and hard/soft baseline
+writes by the most recent adapter boot row, so each plugin version and each
+same-PID HMR remount has its own measured totals and weighted read rate. Each
+mount row (like `conversationUsage`, `auxiliaryUsage` and
+`usageBeforeFirstMount`) reports:
+
+- `observed`: attempts with complete reported input and cache-read tokens, the
+  only attempts whose tokens enter the weighted rate and sums;
+- `pending`: open attempts (`outcome='started'`, `completed_at IS NULL`) with no
+  usage sample yet. They are in flight or possibly stale after an interruption,
+  and may settle on a later report;
+- `unknown_breakdown`: a usage sample exists but input or cache-read tokens are
+  missing, including a silent provider that never reported cache reads (an
+  explicit zero cache read is observed, not unknown);
+- `unknown_no_usage`: the attempt already finished or aborted without any usage
+  sample; `unknown = unknown_no_usage + unknown_breakdown` is the permanently
+  unknown count, while `no_usage_row = pending + unknown_no_usage` keeps the
+  raw attempts-without-sample total. Every attempt is accounted for exactly
+  once: `attempts = observed + pending + unknown`.
+
+Neither pending nor unknown is counted as a miss or enters token arithmetic, so
+the weighted rate never drops just because telemetry is late. A mount with no
+observed traffic reports a null rate rather than zero. Mount attribution is a
+boot-ordered time association, not proof that all uncached tokens were caused
+by the plugin.
 
 ## Configuration
 
@@ -267,6 +488,9 @@ exception swallowed fail-open).
 
 ### Operations commands
 
+The commands below run from a source checkout; local tooling under `scripts/` is
+not included in the published package.
+
 ```sh
 npm test               # vitest run
 npm run gate           # full gate: typecheck + suite + build + acceptance + memory audit + records
@@ -312,7 +536,7 @@ package's structural answer):
 
 - **Fail-loud capability probing**: `probeDshSeams` validates seam availability at boot and
   throws when absent — never silently pretends to manage context;
-- **Version fences**: the adapter DB schema chain is at **v10** (forward migrations; a
+- **Version fences**: the adapter DB schema chain is at **v11** (forward migrations; a
   newer DB refuses to open); the **own corpus** `memories.db` inherits the **v95** starting
   point (switched 2026-10-13, numbering owned by this plugin; `MEMORY_SCHEMA_MAX_VERSION`
   guards the migration line) — beyond it, reads refuse and writes degrade to read-only
@@ -322,7 +546,7 @@ package's structural answer):
 - **Two-database layout**:
   - **Adapter DB** `~/.local/share/cortexkit/magic-context-dsh-poc/dsh-magic-context.db`
     (tags / usage / pending_drops / compartments / baseline / domains / queues / journal…,
-    schema v10);
+    schema v11);
   - **Own corpus** `~/.local/share/cortexkit/magic-context-dsh-poc/memories.db` (project
     memories + global-domain rows + profile + vectors; the legacy `context.db` is sealed
     and unread — the 2026-10-13 hard split; the upstream relationship is feature-following

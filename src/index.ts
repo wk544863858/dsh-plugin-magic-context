@@ -40,6 +40,7 @@
  *    checkpoint-summarizing engine competes with the reclaim lanes.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { createRequire } from 'node:module'
 import {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   DSH_EVENTS,
@@ -78,6 +79,8 @@ import z from '@deepseek-ai/schemastery'
 import { ensureTag, tagPrefix } from './core/tagger.ts'
 import { recoverOrphanHistorianRuns, type Journal } from './core/journal.ts'
 import { defaultDataDir, openStores, SCHEMA_VERSION } from './core/stores.ts'
+import { PrefixCacheLedger } from './core/prefix-cache.ts'
+import { ledgerObserverSink, observeLlmStream, type ObservedChunk, type ObservedGenerateOptions } from './dsh/cache-observer.ts'
 import { errText, type UsageRecord } from './core/types.ts'
 import { liveBoolean, liveNumber, liveRoute, liveString, policyOf } from './dsh/volatile.ts'
 import {
@@ -86,6 +89,9 @@ import {
   type ContextPressureReading,
   type LoggedPressureReading,
 } from './dsh/context-pressure.ts'
+
+/** Same value the manifest and packed distribution carry; surfaced in boot telemetry. */
+const ADAPTER_VERSION = (createRequire(import.meta.url)('../package.json') as { version: string }).version
 
 /**
  * Structural views of the host events this file listens to.
@@ -227,6 +233,31 @@ export async function apply(ctx: Context, config: MagicContextDshConfig = {}): P
     disposers.push((ctx.on as unknown as (n: string, l: unknown) => () => void).call(ctx, name, listener))
   }
 
+  // ── Prefix-cache observation (never edits the model request) ──────────────
+  // The host's documented `llm/stream` waterfall sees assembled provider-neutral
+  // options and the exact usage chunk of each attempt. No provider-ready byte
+  // guard exists here, so even a configured `enforce` stays observational.
+  let cacheLedger: PrefixCacheLedger | undefined
+  const requestedPrefixMode = liveString(config.prefixCache?.mode, 'audit')
+  if (requestedPrefixMode !== 'off') {
+    try {
+      cacheLedger = new PrefixCacheLedger(stores.dbPath)
+      const sink = ledgerObserverSink(cacheLedger)
+      on('llm/stream', (options: ObservedGenerateOptions, next: () => AsyncIterable<ObservedChunk>) =>
+        observeLlmStream(options, next, sink))
+      stores.setMeta('prefix_cache_mode', 'audit')
+      if (requestedPrefixMode === 'enforce') {
+        ctx.logger.warn('magic-context dsh adapter: prefixCache.enforce is not available without a provider-ready host byte guard; observing in audit mode')
+      }
+    } catch (error) {
+      cacheLedger = undefined
+      ctx.logger.warn(`magic-context dsh adapter: prefix-cache observer unavailable: ${errText(error)}`)
+      stores.setMeta('prefix_cache_mode', 'unavailable')
+    }
+  } else {
+    stores.setMeta('prefix_cache_mode', 'off')
+  }
+
   // ── The compaction seam ────────────────────────────────────────────────────
   // Occupying `ctx.compaction` is what makes this adapter authoritative over
   // reclaim. The seam is FIRST-COME-FIRST-SERVED — measured on the real host
@@ -355,6 +386,7 @@ export async function apply(ctx: Context, config: MagicContextDshConfig = {}): P
     reconcileEngine: () => reconcileEngine(),
     searchHints,
     noteSessionRoute: route => { lastSessionRoute = route },
+    ...cacheLedger === undefined ? {} : { cacheTelemetry: cacheLedger },
   }))
 
   // ── §N§ tags on tool results at landing (Phase 0) ─────────────────────────
@@ -846,6 +878,17 @@ export async function apply(ctx: Context, config: MagicContextDshConfig = {}): P
 
   journal?.info('boot', `adapter booted (tools: ${toolMode}, historian: ${liveBoolean(config.historianEnabled, true) === false ? 'off' : llm === undefined ? 'no-llm' : 'on'})`, {
     version: 'phase2',
+    // One top-level key: the journal bounds payloads at 20 keys/depth 3, and
+    // the existing policy block must remain inside that budget.
+    adapter: {
+      version: ADAPTER_VERSION,
+      // Survives across DSH HMR remounts: the host PID stays the same while a
+      // hot-reloaded adapter writes a newer boot row.
+      pid: process.pid,
+      runtime: { node: process.versions.node, electron: process.versions.electron ?? null },
+      platform: process.platform,
+      architecture: process.arch,
+    },
     dbPath: stores.dbPath,
     schemaVersion: SCHEMA_VERSION,
     recoveredHistorianRuns,
@@ -908,6 +951,7 @@ export async function apply(ctx: Context, config: MagicContextDshConfig = {}): P
     adapterDisposed = true
     for (const dispose of disposers.splice(0)) dispose()
     telemetry?.close()
+    cacheLedger?.close()
     memoryWriter?.close()
     profileWriter?.close()
     memorySearch?.close()
@@ -1003,6 +1047,19 @@ export const Config = z.object({
    */
   tags: z.object({
     retentionDays: z.number().min(1).default(30).volatile(),
+  }),
+
+  /**
+   * Observability-first rollout: the ledger and protocol primitives ship now,
+   * but the provider-ready host byte guard does not exist yet, so `enforce`
+   * is not admitted by this build. String validation keeps older schemastery
+   * builds compatible; consumers narrow to PrefixCacheMode.
+   */
+  prefixCache: z.object({
+    mode: z.string().default('audit').volatile(),
+    overlayBudgetTokens: z.number().min(256).default(2048).volatile(),
+    maxNonUrgentChangeDelayMs: z.number().min(0).default(300000).volatile(),
+    shadowCosts: z.boolean().default(true).volatile(),
   }),
 
   policy: z.object({

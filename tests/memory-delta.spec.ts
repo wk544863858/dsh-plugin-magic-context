@@ -724,7 +724,7 @@ describe('baseline rendering: the delta lane stays inside m[1] (A7)', () => {
 describe('adapter store: the per-session mutation cursor (schema v6)', () => {
   it('round-trips the cursor and the epoch fingerprint', () => {
     const dataDir = tempDir('mc-delta-store-')
-    expect(SCHEMA_VERSION).toBe(10)
+    expect(SCHEMA_VERSION).toBe(11)
     const stores = openStores(dataDir)
     try {
       stores.saveBaselineState({
@@ -799,7 +799,7 @@ describe('adapter store: the per-session mutation cursor (schema v6)', () => {
     const check = new DatabaseSync(dbPath, { readOnly: true })
     try {
       const version = check.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }
-      expect(version.value).toBe('10')
+      expect(version.value).toBe('11')
       const names = new Set(
         (check.prepare('PRAGMA table_info(baseline_state)').all() as Array<{ name: string }>).map(row => row.name),
       )
@@ -958,20 +958,24 @@ function makePassHarness(
     newMemoryIds?: readonly number[]
   } = {},
   seed?: { type: string; data: unknown },
+  recall?: (watermark: number | undefined) => NonNullable<Parameters<typeof runManagementPass>[0]['memories']>,
 ): PassHarness {
   const dataDir = tempDir('mc-delta-pass-')
   const stores = openStores(dataDir)
   const fake = makeSession(seed)
   const sessionId = 's-delta'
   let clock = 1_000_000
-  const memories = {
+  const staticMemories = {
     digest: 'digest-1',
     lines: ['- [CONSTRAINTS] never commit secrets'],
     newLines: memoryOverride.newLines ?? [],
     newMemoryIds: memoryOverride.newMemoryIds ?? [],
   }
-  const pass = (input: { updates: MemoryUpdateLine[]; cursor?: number; fingerprint?: string }): boolean =>
-    runManagementPass({
+  const pass = (input: { updates: MemoryUpdateLine[]; cursor?: number; fingerprint?: string }): boolean => {
+    const memories = recall === undefined
+      ? staticMemories
+      : recall(stores.baselineState(sessionId)?.maxMemoryId)
+    return runManagementPass({
       session: fake.session,
       sessionId,
       stores,
@@ -987,6 +991,7 @@ function makePassHarness(
         ...input.fingerprint === undefined ? {} : { projectEpochFingerprint: input.fingerprint },
       },
     }).baselineUpdated
+  }
   return {
     stores,
     sessionId,
@@ -1267,6 +1272,125 @@ describe('management pass: the m[1] delta lane', () => {
         .map(line => line.targetMemoryId)).toEqual([24, 25])
     } finally {
       bridge.close()
+      h.stores.close()
+    }
+  })
+
+  it('keeps additive memories in m[1] after a HARD rebuild instead of rebasing a second time', () => {
+    const contextPath = makeContextDb({
+      memories: [
+        { id: 1, project: 'git:mine', content: 'first pooled fact' },
+        { id: 2, project: 'git:mine', content: 'second pooled fact' },
+        { id: 3, project: 'git:mine', content: 'third pooled fact' },
+      ],
+      epochs: { 'git:mine': 1 },
+    })
+    const bridge = openMemoryBridge({ dbPath: contextPath, logger: captureLogger() })
+    // Drive the real recall with the watermark stored by the previous pass,
+    // exactly as pre-step does. The returned digest therefore covers only the
+    // rows at or below that watermark.
+    const recall = (watermark: number | undefined): NonNullable<Parameters<typeof runManagementPass>[0]['memories']> => {
+      const recalled = bridge.recall({
+        project: 'git:mine',
+        budgetTokens: 8000,
+        limit: 40,
+        now: 1000,
+        ...watermark === undefined ? {} : { maxMemoryId: watermark },
+      })
+      if (recalled === undefined) throw new Error('expected recalled memories')
+      return {
+        digest: recalled.digest,
+        lines: recalled.lines,
+        newLines: recalled.newLines,
+        newMemoryIds: recalled.newRows.map(row => row.id),
+        baselineIds: recalled.rows.map(row => row.id),
+        eligibleIds: recalled.eligibleIds,
+        eligibleRows: recalled.eligibleRows,
+        maxMemoryId: bridge.maxMemoryId('git:mine'),
+      }
+    }
+    const h = makePassHarness({}, undefined, recall)
+    try {
+      const initial = recall(undefined)
+      expect(initial.newLines).toEqual([])
+      expect(h.pass({ updates: [], cursor: 0, fingerprint: 'fp-a' })).toBe(true)
+      expect(h.stores.baselineState(h.sessionId)).toMatchObject({
+        epoch: 1,
+        maxMemoryId: 3,
+        memoriesDigest: initial.digest,
+      })
+
+      // A new row enters the additive lane. It must not enter the digest.
+      const db = new DatabaseSync(contextPath)
+      try {
+        db.prepare(
+          `INSERT INTO memories(id, project_path, category, content, normalized_hash, scope, shareable, status, expires_at,
+                                superseded_by_memory_id, first_seen_at, created_at, updated_at, last_seen_at)
+           VALUES(4, 'git:mine', 'CONSTRAINTS', 'new additive fact', 'hash-4', 'project', 0, 'active', NULL, NULL, 1000, 1000, 1000, 1000)`,
+        ).run()
+      } finally {
+        db.close()
+      }
+
+      // An unrelated HARD trigger changes the epoch, not the memory pool. The
+      // recall was built with watermark 3, so the rebuilt digest covers rows
+      // 1–3 only and row 4 is rendered as an addition.
+      expect(h.pass({ updates: [], cursor: 0, fingerprint: 'fp-b' })).toBe(true)
+      const rebuilt = h.stores.baselineState(h.sessionId)!
+      expect(rebuilt.epoch).toBe(2)
+      expect(rebuilt.memoriesDigest).toBe(initial.digest)
+      expect(rebuilt.maxMemoryId).toBe(3)
+      expect(h.text()).toContain('new additive fact')
+      expect(h.text()).toContain('<new-memories>')
+
+      // Keep the watermark that actually produced the frozen digest. If the
+      // HARD pass advanced it to 4, this next pass would recall rows 1–4 as
+      // m[0], get a different digest, and pay a second HARD rebuild.
+      const blockAfterHard = blockOf(h.text())
+      expect(h.pass({ updates: [], cursor: 0, fingerprint: 'fp-b' })).toBe(false)
+      const settled = h.stores.baselineState(h.sessionId)!
+      expect(settled.epoch).toBe(2)
+      expect(settled.maxMemoryId).toBe(3)
+      expect(settled.memoriesDigest).toBe(initial.digest)
+      expect(blockOf(h.text())).toBe(blockAfterHard)
+    } finally {
+      bridge.close()
+      h.stores.close()
+    }
+  })
+
+  it('keeps a generation byte-stable when wall time crosses its header and tier boundaries', () => {
+    const h = makePassHarness()
+    try {
+      const created = h.stores.allocateCompartment(
+        h.sessionId,
+        {
+          tiers: { p1: 'FROZEN P1 detail', p2: 'compressed p2', p3: 'p3 only', p4: 'p4 only' },
+          importance: 50,
+          facts: [],
+          events: [],
+        },
+        { startSeq: 1, endSeq: 2, seqs: [1, 2], tokens: 100 },
+        1,
+        500_000,
+      )
+      h.stores.markCompartmentLanded(h.sessionId, created.compartmentId, 1)
+
+      // HARD at 1,000,000: the compartment is 500,000 ms old → 8m, p1.
+      expect(h.pass({ updates: [], cursor: 0, fingerprint: 'fp-a' })).toBe(true)
+      const frozenBlock = blockOf(h.text())
+      expect(frozenBlock).toContain('FROZEN P1 detail')
+      expect(frozenBlock).toContain('[p1, importance 50, 8m ago]')
+      expect(h.stores.baselineState(h.sessionId)?.frozenAt).toBe(1_000_000)
+
+      // Wall time now makes it 600,001 ms old: live rendering would switch to
+      // p2 and print "10m ago". Neither age drift nor decay may rewrite m[0].
+      h.setNow(1_100_001)
+      expect(h.pass({ updates: [], cursor: 0, fingerprint: 'fp-a' })).toBe(false)
+      expect(blockOf(h.text())).toBe(frozenBlock)
+      expect(h.stores.baselineState(h.sessionId)?.frozenAt).toBe(1_000_000)
+      expect(h.stores.baselineState(h.sessionId)?.epoch).toBe(1)
+    } finally {
       h.stores.close()
     }
   })

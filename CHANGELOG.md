@@ -8,6 +8,59 @@
 的上下文管理与记忆能力移植到 DSH 的插件 / surface 体系上。代码出处、被 vendored 的第三方文件与
 钉住的上游 revision 见 [NOTICE](NOTICE)；上游自身的变更历史请见上游仓库。
 
+## [0.11.5] - 2026-12-25
+
+**本版是默认 `audit` 的审计/影子版本，不改变发送字节。** 它加入前缀缓存的被动观测账本、
+影子投影规划与基线稳定性修复；严格不可变投递、`enforce` 执行和覆盖层的真实缓存收益
+不在本版交付范围内。
+
+### Added
+
+- **schema v11 审计账本（增量迁移）**：新增 `cache_*`、`observer_heads`、`policy_events`、
+  `policy_exposures`、`shadow_cost_samples`、`outcome_labels`、`experiment_assignments` 与
+  `prefix_*` / `overlay_*` 等表；`prefixCache.mode` 默认 `audit`，`off` 关闭被动观测。
+- **被动 `llm/stream` 观测**：按尝试记录组装选项指纹与 usage；`options-extend` /
+  `options-identical` / `options-changed` 仅是 provider-neutral 的组装选项关系，不是最终
+  线字节证明；缺少 usage 字段保持 unknown，不当作未命中；显式零缓存读取仍是已观测值。
+- **影子投影规划（仅计数、规划，不发送）**：在执行档由真实 recall 的 `eligibleRows` 与
+  `retiredIds` 生成按会话的 seed/append/rebase 计划，写入
+  `cache_transitions(kind='shadow.projection')`。预算约束当前世代的累计 tail：追加会越过
+  `prefixCache.overlayBudgetTokens` 时规划 `rebase`（`trigger: 'overlay-budget'`、epoch + 1、
+  `hardChanges: 0`、tail 归零），硬失效同样换代并归零；调低预算后下一次变更即触发。
+  仅临时渲染 overlay 以估算大小/哈希，遥测不落正文，不写生产投影表；状态在重启/重载后
+  重新 seed。
+- **零模型调用的影子成本与策略遥测**：记录 baseline 刷新原因与冻结时钟/live decay 的
+  估算对比、压力调度决策、Historian 运行的 started/done/failed 与耗时、以及确定性 canary
+  答案评分器（仅标签与分数；不自行调用模型）。
+- **只读缓存报告**：`scripts/cache-report.mjs`（`npm run cache:report -- --db PATH ...`）
+  汇总会话与辅助调用、按挂载归因、基线写入后的分相统计、pending/unknown 口径与影子规划；
+  区分新旧单批/累计预算行，不对旧账本事后改写口径。该脚本与开发脚本不随发布包提供。
+
+### Fixed
+
+- **HARD 重建不再误推进记忆水位**：recall 已用传入水位把较新行留在 `<new-memories>`；
+  HARD 现在冻结实际产生 digest 的水位，只有首次/无水位基线才写入当前最大 id，避免下一次
+  recall 立刻因 digest 变化再次 HARD。
+- **同世代基线渲染冻结时钟**：年龄标题与衰减分层使用该世代的 `frozenAt`，不再随墙钟漂移
+  改写未变的 m[0]；live decay 只用于零成本的影子估算。
+- **v10 空记忆池 digest 兼容**：旧库的 `""` 与当前空池 SHA-1 视为同一空集，非空变化仍触发
+  HARD。
+- **遥测隔离**：账本写入与 Historian 运行遥测失败均被隔离，不改变投递、压缩阈值、记忆选择
+  或 Historian 结果。
+- **客户端遥测详情面板定位**：面板改为挂载到 document body 并使用 CSS anchor positioning
+  与宿主统计弹窗对齐，避免被停靠输入区裁剪或遮挡；缺少 anchor 支持时回退到视口角落定位。
+
+### Notes
+
+- **本版未启用严格投递**：核心投影状态机（快照、不可变 overlay、确认与换代）已实现并有
+  测试，但未接入发送路径；没有 provider-ready 的宿主出站字节守卫，配置 `enforce` 只告警并
+  保持 `audit`。不能据此宣称已获得覆盖层缓存节省。
+- **真实流量只验证了观测与既有基线行为**：基线 soft/hard 刷新仍会在语义变化时改写早期
+  节点并产生冷调用；影子真实流量尚未触发新预算 rebase 路径（确定性测试覆盖）。本地审计
+  快照、口径与已知限制见 README 的 “Validation snapshot and known limits” 章节。
+- **Release artifacts**：仅本地开发使用的脚本（如 `scripts/dev-hmr.mjs`）与过程性文档不进入
+  发布包或发布产物；版本号采用标准语义化版本 `0.11.5`。
+
 ## [0.11.4] - 2026-12-13
 
 **中文检索从"能搜到"变成"第一屏就对"。** 中文查询此前只能靠 LIKE 子串兜底，或依赖对中文
@@ -238,7 +291,8 @@ npm Trusted Publishing（OIDC）：仓库不再保存任何 npm 凭据，发布�
 - 插件数据目录沿用上游命名空间（`~/.local/share/cortexkit/magic-context-dsh-poc/`）以保持出处
   连续，自 2026-10-13 起与上游 MC 数据库分家，插件自有 `memories.db` 无共享兼容义务。
 
-[Unreleased]: https://github.com/wk544863858/dsh-plugin-magic-context/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/wk544863858/dsh-plugin-magic-context/compare/v0.11.5...HEAD
+[0.11.5]: https://github.com/wk544863858/dsh-plugin-magic-context/compare/v0.11.4...v0.11.5
 [0.10.1]: https://github.com/wk544863858/dsh-plugin-magic-context/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/wk544863858/dsh-plugin-magic-context/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/wk544863858/dsh-plugin-magic-context/releases/tag/v0.9.0

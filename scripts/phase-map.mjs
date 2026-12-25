@@ -75,6 +75,8 @@ const PHASE_A = [
   'tests/domain-visibility.spec.ts',
   'tests/memory-delta.spec.ts',
   'tests/memory-sharing.spec.ts',
+  'tests/prefix-cache.spec.ts',
+  'tests/shadow-projection-wiring.spec.ts',
 ]
 
 /**
@@ -116,6 +118,7 @@ const PHASE_D = [
   'tests/historian-pairing.spec.ts',
   'tests/baseline-stability.spec.ts',
   'tests/report-dilution.spec.ts',
+  'tests/release-manifest.spec.ts',
 ]
 
 export const PHASES = [

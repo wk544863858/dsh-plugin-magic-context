@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-magic-context",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "description": "Magic Context for DeepSeek Harness: reversible context reclaim, an out-of-band historian, an m[0]/m[1] baseline, project memories in the plugin's own corpus, and the compaction seam.",
   "keywords": [
     "deepseek-harness",
@@ -58,6 +58,7 @@
     }
   },
   "scripts": {
+    "dev": "node scripts/dev-hmr.mjs",
     "build": "tsc -p tsconfig.build.json && node scripts/copy-client.mjs",
     "pack:dist": "node scripts/mc-pack-dist.mjs",
     "typecheck": "tsc --noEmit",
@@ -67,6 +68,7 @@
     "phase": "node scripts/mc-phase.mjs",
     "check:i18n": "node scripts/mc-i18n-check.mjs",
     "doctor": "node scripts/dsh-doctor.mjs",
+    "cache:report": "node scripts/cache-report.mjs",
     "build:seeds": "node scripts/build-reference-seeds.mjs",
     "prepublishOnly": "npm run build"
   },

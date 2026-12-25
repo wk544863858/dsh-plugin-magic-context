@@ -44,8 +44,10 @@ import {
 import { appendSessionNotice } from './session-notice.ts'
 import { detectProjectDrift } from './project-drift.ts'
 import type { MagicContextDshConfig } from './config.ts'
+import type { PrefixCacheLedger } from '../core/prefix-cache.ts'
+import { ShadowProjectionTracker, semanticMemoriesFromRecall } from '../core/prefix-shadow.ts'
 import type { MemoryLane } from './memory-lane.ts'
-import { liveBoolean, liveRoute } from './volatile.ts'
+import { liveBoolean, liveNumber, liveRoute } from './volatile.ts'
 import { planSearchHint, type SearchHintTracker } from './search-hint.ts'
 
 /** Identities shared by the preStep, the maintenance sweep and the panel. */
@@ -72,6 +74,8 @@ export interface PreStepDeps {
   activePolicy: () => PressurePolicy
   /** Auto-search hint state: one hint per user turn, shared across preSteps. */
   searchHints?: SearchHintTracker
+  /** Observational prefix-cache/cost ledger; failure never affects the pass. */
+  cacheTelemetry?: PrefixCacheLedger
   /**
    * Records the main conversation's latest provider/model route, so the
    * maintenance lane can follow it (an explicit pin still wins). Optional so
@@ -124,6 +128,8 @@ export function preStepListener(deps: PreStepDeps): PreStepListener {
   const deferStreak = new Map<string, { reason: string; count: number }>()
   /** One-shot flag: a drifted pre-step payload must warn once, not every step. */
   let payloadDriftWarned = false
+  /** Pure counterfactual overlay planner; never affects recall or delivery. */
+  const shadowProjection = deps.cacheTelemetry === undefined ? undefined : new ShadowProjectionTracker()
 
   return async (payload: PreStepPayload, next): Promise<PreStepEnterDecision | { kind: 'reject' }> => {
     // Engine mount/unmount rides the step band: reconcile is two boolean
@@ -281,15 +287,36 @@ export function preStepListener(deps: PreStepDeps): PreStepListener {
       const historyChangedAt = stores.latestHistoryChangeAt(sessionId)
       const pressureStale = latest !== undefined && historyChangedAt !== undefined
         && historyChangedAt > latest.recordedAt
+      const decidedAt = Date.now()
       const pass = decidePass({
         latest,
         pressure,
-        now: Date.now(),
+        now: decidedAt,
         policy,
         // Iron rule: a stranded tool_result 400s every strict-provider request,
         // so it forces the execute band regardless of pressure.
         wireDefects: wireStrandedResults(payload.agent.session).length,
       })
+      try {
+        deps.cacheTelemetry?.recordPolicy({
+          eventId: `pressure:${sessionId}:${String(payload.turn)}:${String(payload.step)}`,
+          sessionId,
+          category: 'pressure-scheduling',
+          choice: pass.kind,
+          reason: pass.reason,
+          decidedAt,
+          data: {
+            pressure: pressure === undefined ? null : Number(pressure.toFixed(1)),
+            contextWindow: pressureWindow,
+            contextWindowAssumed: context.contextWindow === undefined,
+            provider: context.provider ?? null,
+            model: context.model ?? null,
+            inputTokens: latest?.inputTokens ?? null,
+            cacheReadTokens: latest?.cacheReadTokens ?? null,
+            plannedHistoryChange: pass.kind === 'execute',
+          },
+        })
+      } catch { /* observational only; pressure scheduling must still run */ }
       const usage = latest === undefined ? undefined : {
         input: latest.inputTokens ?? 0,
         cacheRead: latest.cacheReadTokens ?? 0,
@@ -389,6 +416,55 @@ export function preStepListener(deps: PreStepDeps): PreStepListener {
               ? {}
               : { maxId: stores.baselineState(sessionId)?.profileWatermark },
           })
+        // Shadow projection planning over the SAME authoritative rows recall
+        // just read. It never edits what is rendered or sent: the ledger only
+        // receives counts, estimated tail size and hashes. A session that was
+        // seeded and now recalls nothing is observed as an empty authority view,
+        // so removal of its last visible memory is still visible to the plan.
+        if (shadowProjection !== undefined && memoryRecall !== undefined
+          && (memories !== undefined || shadowProjection.has(sessionId))) {
+          try {
+            const semanticRows = memories === undefined
+              ? []
+              : semanticMemoriesFromRecall(memories.eligibleRows, memories.retiredIds)
+            const plan = shadowProjection.observe(
+              sessionId, semanticRows, Date.now(), liveNumber(config.prefixCache?.overlayBudgetTokens, 2048),
+            )
+            if (plan !== undefined) {
+              deps.cacheTelemetry?.transition({
+                sessionId,
+                epoch: plan.epoch,
+                kind: 'shadow.projection',
+                reason: plan.kind,
+                at: plan.at,
+                data: {
+                  shadowOnly: true,
+                  observed: plan.observed,
+                  changes: plan.changes,
+                  hardChanges: plan.hardChanges,
+                  ops: plan.ops,
+                  ...plan.kind === 'append' ? {
+                    batchId: plan.overlay.batchId,
+                    sha256: plan.overlay.sha256,
+                    bytes: plan.overlay.bytes,
+                    estTokens: plan.overlay.estTokens,
+                    budgetTokens: plan.overlay.budgetTokens,
+                    withinBudget: plan.overlay.withinBudget,
+                    tailEstTokens: plan.overlay.tailEstTokens,
+                  } : {},
+                  ...plan.kind === 'rebase' ? {
+                    trigger: plan.trigger,
+                    tailEstTokens: plan.tailEstTokens,
+                    ...plan.trigger === 'overlay-budget' ? {
+                      batchEstTokens: plan.batchEstTokens,
+                      budgetTokens: plan.budgetTokens,
+                    } : {},
+                  } : {},
+                },
+              })
+            }
+          } catch { /* shadow telemetry must never disturb recall or the pass */ }
+        }
         // A2 (MC getVisibleMemoryIds): the ids the injected block renders NOW
         // are what ctx_memory search suppresses as already-visible. Replaced
         // per pass, process-memory only, fail-open when absent.
@@ -489,6 +565,7 @@ export function preStepListener(deps: PreStepDeps): PreStepListener {
           pressure,
           ...pressureStale ? { pressureStale: true } : {},
           ...journal === undefined ? {} : { journal },
+          ...deps.cacheTelemetry === undefined ? {} : { cacheTelemetry: deps.cacheTelemetry },
           ...context.provider === undefined || context.model === undefined
             ? {}
             : { route: { provider: context.provider, model: context.model } },
@@ -499,6 +576,7 @@ export function preStepListener(deps: PreStepDeps): PreStepListener {
               historian: {
                 llm,
                 ...generationRoute === undefined ? {} : { route: generationRoute },
+                ...deps.cacheTelemetry === undefined ? {} : { cacheTelemetry: deps.cacheTelemetry },
               },
             },
           ...memoryRecall === undefined
