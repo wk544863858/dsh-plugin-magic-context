@@ -95,14 +95,14 @@
     "@deepseek-ai/dsh-token-meter": "0.2.1-rc.1",
     "@deepseek-ai/dsh-tools": "0.2.1-rc.1",
     "@deepseek-ai/schemastery": "3.18.5",
-    "@huggingface/tokenizers": "0.2.0",
+    "@huggingface/tokenizers": "0.3.0",
     "@types/node": "^24.19.1",
     "onnxruntime-common": "1.31.0-dev.20260911-2a43ec07e",
     "typescript": "^5.9.3",
     "vitest": "^4.1.8"
   },
   "dependencies": {
-    "@huggingface/tokenizers": "0.2.0",
+    "@huggingface/tokenizers": "0.3.0",
     "onnxruntime-common": "1.31.0-dev.20260911-2a43ec07e"
   }
 }
